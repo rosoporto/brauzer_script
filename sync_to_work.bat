@@ -1,8 +1,8 @@
 @echo off
 chcp 65001 > nul
-rem Материнская (E:) -> рабочая (G:): ТОЛЬКО код, документация, батники.
-rem Исправили баг на материнской / закоммитили - нажали этот батник.
-rem Профили и аккаунты на G: этот режим НЕ трогает и не удаляет.
-rem Ядро синхронизации: sync_work.ps1 -Direction ToWork
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0sync_work.ps1" -Direction ToWork
+rem Материнская (E:) -> рабочая (G: или другая буква): ТОЛЬКО код.
+rem Необязательный аргумент - путь рабочей копии, если буква диска сменилась:
+rem   sync_to_work.bat H:\brauzer_script
+rem Если на рабочей найден хотфикс кода - батник остановится и подскажет.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0sync_work.ps1" -Direction ToWork %*
 pause

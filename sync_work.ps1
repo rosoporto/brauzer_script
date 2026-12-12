@@ -1,62 +1,65 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Синхронизация материнской копии (E:, разработка) и рабочей копии (G:, аккаунты).
+    Синхронизация материнской копии (E:, разработка) и рабочей копии (G: или другая буква, эксплуатация).
 
 .DESCRIPTION
-    Термины: батники sync_to_work.bat / sync_from_work.bat — это кнопки-обёртки.
-    Ядро синхронизации — этот скрипт (sync_work.ps1): он вызывает robocopy.
-    Обмениваются не «ядро» и не код как таковой, а ФАЙЛЫ, каждый в свою сторону
-    и по своему назначению:
+    Термины: батники sync_*.bat — кнопки-обёртки. Ядро синхронизации — этот
+    скрипт (sync_work.ps1, вызывает robocopy). Обмениваются ФАЙЛАМИ две копии,
+    каждая в свою сторону и только своим назначением:
 
-      Материнская E:\AutoClaw2_projects\brauzer_script
-        — разработка: здесь правят код и баги, здесь живёт Git.
-      Рабочая G:\brauzer_script
-        — эксплуатация: здесь запускают браузер, здесь «растут» аккаунты
-          (папка profiles\ с сессиями и прокси).
+      Материнская (разработка, Git)  — по умолчанию E:\AutoClaw2_projects\brauzer_script
+      Рабочая (эксплуатация, аккаунты растут в profiles\) — по умолчанию G:\brauzer_script
 
-    Режимы по умолчанию (без лишних флагов):
+    БУКВА ДИСКА РАБОЧЕЙ МОЖЕТ МЕНЯТЬСЯ: рабочая копия ищется не только по
+    жёсткому G:\, но и сканированием всех дисков (папка brauzer_script с
+    engine\launcher.py), а также по месту запуска этого скрипта. Явный путь
+    можно задать: -WorkPath X:\brauzer_script (батники пробрасывают %1).
 
-    -Direction ToWork   : материнская -> рабочая, ТОЛЬКО КОД
-                          (engine/, docs/, *.bat, *.ps1, README, requirements...).
-                          Профили, python/, camoufox_bin/, wheelhouse/, backups/,
-                          logs/ на G: НЕ трогаются — новые аккаунты на рабочей
-                          копии не могут быть снесены отправкой фикса с материнской.
-                          Удаления файлов кода на материнской зеркалятся на G:.
+    Режимы по умолчанию:
 
-    -Direction FromWork : рабочая -> материнская, ТОЛЬКО ПРОФИЛИ И БЭКАПЫ
-                          (profiles\, backups\), СЛИЯНИЕМ без удалений:
-                          новые аккаунты с G: дописываются на E:, изменённые
-                          файлы обновляются, но ничего на E: не удаляется и
-                          код на материнской не перезаписывается.
+    -Direction ToWork    : материнская -> рабочая, ТОЛЬКО КОД.
+                           Профили на G: не трогаются. ЗАЩИТА: если на рабочей
+                           копии найдены файлы кода новее парных на материнской
+                           (возможный хотфикс, сделанный прямо на G:), ToWork
+                           останавливается и печатает список — сначала забери
+                           хотфикс (FromWork -CodeMerge), либо осознанно
+                           -Force. -DryRun защиту не блокирует, а предупреждает.
 
-    Явные аварийные/легаси режимы:
+    -Direction FromWork  : рабочая -> материнская, ТОЛЬКО ПРОФИЛИ И БЭКАПЫ,
+                           слиянием без удалений. КОД НЕ ПЕРЕЗАПИСЫВАЕТСЯ —
+                           то есть хотфикс кода на G: этим режимом НЕ уезжает
+                           на E:. Для него есть отдельный режим ниже.
 
-    -Full               : полное зеркало /MIR в выбранном направлении.
-                          ОПАСНО: лишнее в приёмнике удаляется (включая новые
-                          профили). Только для первичной выкладки на пустую копию.
-    -CodeOnly           : для FromWork — зеркало только кода G: -> E:
-                          (перезапишет код материнской рабочей версией).
-                          Для ToWork это и есть режим по умолчанию.
+    -Direction FromWork -CodeMerge :
+                           рабочая -> материнская, КОД СЛИЯНИЕМ (хотфиксы):
+                           копируются только файлы кода новее на рабочей (/XO —
+                           файлы новее на материнской не перезаписываются),
+                           ничего не удаляется. После этого на E: нужен
+                           git diff / коммит, затем обычный ToWork обратно.
 
-    Никогда не синхронизируются: .git (каноническая история — на материнской),
-    .zwork, __pycache__, *.pyc/*.pyo.
+    Явные аварийные режимы:
 
-    -DryRun             : только план robocopy /L, ничего не менять.
+    -Full                : полное зеркало /MIR в выбранном направлении.
+                           ОПАСНО: лишнее в приёмнике удаляется (включая новые
+                           профили). Только для первичной выкладки.
+    -CodeOnly (FromWork) : зеркало только кода G: -> E: (перезапишет и удалит
+                           лишнее на материнской). Для ToWork -CodeOnly не нужен:
+                           там код и так режим по умолчанию.
 
-    Перед FromWork (слияние профилей) закройте браузер в рабочей копии,
-    иначе занятые файлы сессии могут не скопироваться.
+    Никогда не синхронизируются: .git (история — на материнской), .zwork,
+    __pycache__, *.pyc/*.pyo.  -DryRun — только план robocopy /L.
+
+    Перед FromWork (слияние профилей) закройте браузер на рабочей копии.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\sync_work.ps1 -Direction ToWork
-    powershell -ExecutionPolicy Bypass -File .\sync_work.ps1 -Direction FromWork
-    powershell -ExecutionPolicy Bypass -File .\sync_work.ps1 -Direction ToWork -DryRun
-    powershell -ExecutionPolicy Bypass -File .\sync_work.ps1 -Direction ToWork -Full
+    powershell -ExecutionPolicy Bypass -File .\sync_work.ps1 -Direction CodeMergeFromWork
+    powershell -ExecutionPolicy Bypass -File .\sync_work.ps1 -Direction FromWork -WorkPath H:\brauzer_script
 
 .NOTES
-    Git: коммиты делать на материнской копии. В рабочей .git — снимок на момент
-    первичной копии; код после коммита отправляется через ToWork, а история
-    не зеркалится (см. docs/WORK-COPY-AND-GIT.md).
+    Git: коммиты — на материнской копии. Хотфикс с рабочей: сначала
+    -CodeMerge на E:, потом git diff и коммит там же.
 #>
 [CmdletBinding()]
 param(
@@ -64,53 +67,105 @@ param(
     [ValidateSet('ToWork', 'FromWork')]
     [string]$Direction,
 
+    [string]$WorkPath,
+    [string]$LocalPath,
     [switch]$CodeOnly,
+    [switch]$CodeMerge,
     [switch]$Full,
+    [switch]$Force,
     [switch]$DryRun
 )
 
 $ErrorActionPreference = 'Stop'
 
-$LocalPath = 'E:\AutoClaw2_projects\brauzer_script'
-$WorkPath  = 'G:\brauzer_script'
+$DefaultMother = 'E:\AutoClaw2_projects\brauzer_script'
+$DefaultWork   = 'G:\brauzer_script'
+
+function Test-ProjectRoot {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    return (Test-Path -LiteralPath (Join-Path $Path 'engine\launcher.py')) -and
+           (Test-Path -LiteralPath (Join-Path $Path 'sync_work.ps1'))
+}
+
+function Find-ProjectRoots {
+    $Roots = @()
+    foreach ($Drive in (Get-PSDrive -PSProvider FileSystem)) {
+        $Candidate = Join-Path $Drive.Root 'brauzer_script'
+        if (Test-ProjectRoot $Candidate) { $Roots += $Candidate }
+    }
+    foreach ($Known in @($DefaultMother, $DefaultWork, $PSScriptRoot)) {
+        if ((Test-ProjectRoot $Known) -and ($Roots -notcontains $Known)) {
+            $Roots += $Known
+        }
+    }
+    return @($Roots | Sort-Object -Unique)
+}
+
+# --- Определение пары копий: материнская / рабочая (устойчиво к смене буквы) ---
+$ThisRoot = $null
+if (Test-ProjectRoot $PSScriptRoot) {
+    $ThisRoot = (Resolve-Path -LiteralPath $PSScriptRoot).Path
+}
+
+$FoundRoots = Find-ProjectRoots
+
+if ($LocalPath) {
+    $MotherPath = $LocalPath
+} elseif ($ThisRoot -and ($ThisRoot -match 'AutoClaw2_projects')) {
+    $MotherPath = $ThisRoot
+} elseif (Test-ProjectRoot $DefaultMother) {
+    $MotherPath = $DefaultMother
+} else {
+    $MotherPath = ($FoundRoots | Where-Object { $_ -ne $ThisRoot } | Select-Object -First 1)
+}
+
+if ($WorkPath) {
+    $WorkResolved = $WorkPath
+} elseif ($ThisRoot -and $ThisRoot -ne $MotherPath) {
+    $WorkResolved = $ThisRoot
+} elseif (Test-ProjectRoot $DefaultWork) {
+    $WorkResolved = $DefaultWork
+} else {
+    $WorkResolved = ($FoundRoots | Where-Object { $_ -ne $MotherPath } | Select-Object -First 1)
+}
+
+if (-not $MotherPath -or -not (Test-ProjectRoot $MotherPath)) {
+    throw "Материнская копия не найдена (укажите -LocalPath). Найдено проектов: $($FoundRoots -join '; ')"
+}
+if (-not $WorkResolved -or -not (Test-ProjectRoot $WorkResolved)) {
+    throw "Рабочая копия не найдена ни на G:, ни сканированием дисков (укажите -WorkPath X:\brauzer_script). Найдено проектов: $($FoundRoots -join '; ')"
+}
 
 if ($Direction -eq 'ToWork') {
-    $Source = $LocalPath
-    $Dest   = $WorkPath
+    $Source = $MotherPath
+    $Dest   = $WorkResolved
 } else {
-    $Source = $WorkPath
-    $Dest   = $LocalPath
-}
-
-if (-not (Test-Path -LiteralPath $Source -PathType Container)) {
-    throw "Источник не найден: $Source"
-}
-if (-not (Test-Path -LiteralPath $Dest -PathType Container)) {
-    throw "Приёмник не найден: $Dest`nСначала создайте рабочую копию (см. docs/WORK-COPY-AND-GIT.md)."
-}
-
-$ThisCopy = (Resolve-Path -LiteralPath $PSScriptRoot).Path
-if ($ThisCopy -notin @($LocalPath, $WorkPath)) {
-    Write-Warning "Скрипт запущен из неожиданной папки: $ThisCopy"
-    Write-Warning "Синхронизация всё равно идёт по фиксированным путям ниже; проверьте направление."
+    $Source = $WorkResolved
+    $Dest   = $MotherPath
 }
 
 # --- Выбор режима ---
-$ModeLabel = ''
-$MergePairs = @()   # пары (подпапка) для слияния без удалений
+$UseMirror = $false
+$MergePairs = @()
+$ExcludeDirs = @('.git', '.zwork', '__pycache__')
+$CodeExcludeDirs = @('.git', '.zwork', '__pycache__', 'profiles', 'python', 'camoufox_bin', 'wheelhouse', 'backups', 'logs')
+
 if ($Full) {
     $ModeLabel = 'полное зеркало /MIR (ОПАСНО: лишнее в приёмнике удаляется)'
-    $MirrorCodeDirs = @()  # пусто = зеркалится всё, кроме исключений
     $UseMirror = $true
-    $ExcludeDirs = @('.git', '.zwork', '__pycache__')
 } elseif ($Direction -eq 'ToWork') {
     $ModeLabel = 'материнская -> рабочая, только код (профили на G: не трогаем)'
     $UseMirror = $true
-    $ExcludeDirs = @('.git', '.zwork', '__pycache__', 'profiles', 'python', 'camoufox_bin', 'wheelhouse', 'backups', 'logs')
+    $ExcludeDirs = $CodeExcludeDirs
+} elseif ($CodeMerge) {
+    $ModeLabel = 'рабочая -> материнская, КОД-СЛИЯНИЕ хотфиксов (без удалений, новее на E: не перезаписываем)'
+    $UseMirror = $false
+    $ExcludeDirs = $CodeExcludeDirs
 } elseif ($CodeOnly) {
-    $ModeLabel = 'рабочая -> материнская, только код (перезапишет код на E!)'
+    $ModeLabel = 'рабочая -> материнская, только код, ЗЕРКАЛО (перезапишет код на E!)'
     $UseMirror = $true
-    $ExcludeDirs = @('.git', '.zwork', '__pycache__', 'profiles', 'python', 'camoufox_bin', 'wheelhouse', 'backups', 'logs')
+    $ExcludeDirs = $CodeExcludeDirs
 } else {
     $ModeLabel = 'рабочая -> материнская, только профили и бэкапы, слияние без удалений'
     $UseMirror = $false
@@ -118,15 +173,49 @@ if ($Full) {
 }
 
 Write-Host "Синхронизация ($Direction): $ModeLabel" -ForegroundColor Cyan
-Write-Host "  Источник : $Source"
-Write-Host "  Приёмник : $Dest"
+Write-Host "  Материнская : $MotherPath"
+Write-Host "  Рабочая     : $WorkResolved"
+Write-Host "  Источник    : $Source"
+Write-Host "  Приёмник    : $Dest"
 if ($DryRun) {
     Write-Host "  (dry-run: изменения не вносятся)" -ForegroundColor DarkGray
 }
-if ($Direction -eq 'FromWork' -and -not $UseMirror) {
-    Write-Host "  Внимание: перед слиянием профилей закройте браузер на G:." -ForegroundColor Yellow
-}
 Write-Host ""
+
+# --- Защита ToWork от затирания хотфиксов, сделанных прямо на рабочей копии ---
+if ($Direction -eq 'ToWork' -and -not $Full) {
+    $CodeExtensions = @('.py', '.ps1', '.bat', '.md', '.txt')
+    $Hotfixes = @()
+    $WorkCodeFiles = Get-ChildItem -LiteralPath $WorkResolved -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.FullName -notmatch '\\(profiles|python|camoufox_bin|wheelhouse|backups|logs|\.git|\.zwork|__pycache__)\\' -and
+            ($CodeExtensions -contains $_.Extension.ToLower() -or $_.Name -in @('.gitignore', '.gitattributes'))
+        }
+    foreach ($WorkFile in $WorkCodeFiles) {
+        $Relative = $WorkFile.FullName.Substring($WorkResolved.Length).TrimStart('\')
+        $MotherFile = Join-Path $MotherPath $Relative
+        if (-not (Test-Path -LiteralPath $MotherFile)) { continue }
+        $MotherItem = Get-Item -LiteralPath $MotherFile
+        if ($WorkFile.LastWriteTime -gt $MotherItem.LastWriteTime.AddSeconds(2)) {
+            if ((Get-FileHash -LiteralPath $WorkFile.FullName).Hash -ne (Get-FileHash -LiteralPath $MotherFile).Hash) {
+                $Hotfixes += $Relative
+            }
+        }
+    }
+    if ($Hotfixes.Count -gt 0) {
+        Write-Host "ВНИМАНИЕ: на рабочей копии есть файлы кода новее, чем на материнской (возможный хотфикс):" -ForegroundColor Yellow
+        $Hotfixes | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }
+        if ($DryRun) {
+            Write-Host "Dry-run: блокировки нет, но перед настоящим ToWork забери хотфикс: -Direction FromWork -CodeMerge`n" -ForegroundColor DarkYellow
+        } elseif (-not $Force) {
+            Write-Host "`nToWork остановлен, чтобы не затёрть хотфикс. Дальше: sync_code_from_work.bat (FromWork -CodeMerge)," -ForegroundColor Red
+            Write-Host "потом git diff/коммит на материнской, потом ToWork. Либо осознанно: -Direction ToWork -Force" -ForegroundColor Red
+            exit 2
+        } else {
+            Write-Host "(-Force: продолжаю, хотфиксы на рабочей будут перезаписаны материнской версией)`n" -ForegroundColor Yellow
+        }
+    }
+}
 
 $WorstCode = 0
 
@@ -138,6 +227,11 @@ function Invoke-Robo {
 
 if ($UseMirror) {
     $RoboArgs = @($Source, $Dest, '/MIR', '/R:2', '/W:3', '/NP', '/XD') + $ExcludeDirs + @('/XF', '*.pyc', '*.pyo')
+    if ($DryRun) { $RoboArgs += '/L' }
+    Invoke-Robo -RoboArgs $RoboArgs
+} elseif ($CodeMerge) {
+    # Слияние кода без /MIR: /E копирует новое/изменённое, /XO не перезаписывает файлы новее на приёмнике
+    $RoboArgs = @($Source, $Dest, '/E', '/XO', '/R:2', '/W:3', '/NP', '/XD') + $ExcludeDirs + @('/XF', '*.pyc', '*.pyo')
     if ($DryRun) { $RoboArgs += '/L' }
     Invoke-Robo -RoboArgs $RoboArgs
 } else {
@@ -152,14 +246,13 @@ if ($UseMirror) {
             New-Item -ItemType Directory -Path $DstSub -Force | Out-Null
         }
         Write-Host "Слияние: $SrcSub -> $DstSub" -ForegroundColor Cyan
-        # /E без /MIR: копируем новые и изменённые, ничего не удаляем
+        Write-Host "  Внимание: перед слиянием профилей закройте браузер на рабочей копии." -ForegroundColor Yellow
         $RoboArgs = @($SrcSub, $DstSub, '/E', '/R:2', '/W:3', '/NP', '/XF', '*.pyc', '*.pyo')
         if ($DryRun) { $RoboArgs += '/L' }
         Invoke-Robo -RoboArgs $RoboArgs
     }
 }
 
-# robocopy: 0-7 — успех (есть различия/скопировано), 8+ — ошибка
 if ($WorstCode -lt 8) {
     Write-Host ""
     Write-Host "Синхронизация завершена (robocopy exit $WorstCode)." -ForegroundColor Green
