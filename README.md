@@ -254,3 +254,4 @@ python\python.exe engine\status.py
 Git хранит только код и документацию: `profiles/` с паролями и сессиями, рантайм
 (`python/`, `camoufox_bin/`, `wheelhouse/`) и `backups/` исключены через `.gitignore`.
 Подробно: [docs/WORK-COPY-AND-GIT.md](docs/WORK-COPY-AND-GIT.md).
+Для LLM-агентов (вникнуть в приложение и правильно с ним работать) — [LLM-INSTRUCTIONS.md](LLM-INSTRUCTIONS.md).
