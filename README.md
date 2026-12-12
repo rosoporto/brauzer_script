@@ -240,9 +240,12 @@ python\python.exe engine\status.py
 
 ### Рабочая копия на отдельном диске, синхронизация и Git
 
-Локальная копия (разработка, Git) — `E:\AutoClaw2_projects\brauzer_script`, готовая
-к работе копия — `G:\brauzer_script`. Синхронизация зеркалом — `sync_to_work.bat` /
-`sync_from_work.bat` (ядро `sync_work.ps1`; режимы `-CodeOnly` и `-DryRun`).
+Материнская копия (разработка кода, Git) — `E:\AutoClaw2_projects\brauzer_script`,
+рабочая копия (эксплуатация, аккаунты растут здесь) — `G:\brauzer_script`.
+Синхронизация асимметрична (ядро — `sync_work.ps1`): `sync_to_work.bat` отправляет
+с материнской **только код** (профили на G: не трогает), `sync_from_work.bat` тянет
+с рабочей **только профили и бэкапы** слиянием без удалений. Полное зеркало
+(`-Full`) — только для первичной выкладки.
 Git хранит только код и документацию: `profiles/` с паролями и сессиями, рантайм
 (`python/`, `camoufox_bin/`, `wheelhouse/`) и `backups/` исключены через `.gitignore`.
 Подробно: [docs/WORK-COPY-AND-GIT.md](docs/WORK-COPY-AND-GIT.md).

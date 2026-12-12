@@ -1,61 +1,59 @@
 # Рабочая копия на G:, синхронизация и Git
 
-Дата настройки: 12.12.2026.
+Дата настройки: 12.12.2026. Логика синхронизации уточнена: материнская ↔ рабочая — асимметрично, по назначению каждой копии.
 
 ## Карта копий
 
 | Копия | Путь | Назначение |
 |---|---|---|
-| Локальная | `E:\AutoClaw2_projects\brauzer_script` | разработка кода, канонический Git-репозиторий |
-| Рабочая | `G:\brauzer_script` | готовая к работе портативная копия: свой Python, Camoufox, GeoIP и профили уже внутри, интернет и системный Python не нужны |
+| Материнская | `E:\AutoClaw2_projects\brauzer_script` | разработка: здесь правят код и баги, здесь канонический Git |
+| Рабочая | `G:\brauzer_script` | эксплуатация: здесь запускают браузер, здесь «растут» аккаунты (`profiles\`) |
 
 Рабочая копия — обычная папка проекта целиком (не архив): запускается
 `G:\brauzer_script\profiles\<имя>\start.bat`, как описано в [../README.md](../README.md).
-Первичное создание — полное копирование локальной папки на G: (robocopy), дальше
-поддерживается актуальность скриптами синхронизации ниже.
 
-## Синхронизация (локальная ↔ рабочая)
+## Кто кому что отдаёт (а не «ядро обменивается»)
 
-Скрипты в корне локальной копии:
+Батники — кнопки, **ядро синхронизации — скрипт `sync_work.ps1`** (он вызывает
+robocopy). Обмениваются файлами две стороны, но **каждая в свою сторону и только
+своё**:
 
-* `sync_to_work.bat` — локальная → рабочая (полное зеркало);
-* `sync_from_work.bat` — рабочая → локальная (полное зеркало);
-* ядро — `sync_work.ps1 -Direction ToWork|FromWork [-CodeOnly] [-DryRun]`.
+| Ситуация | Куда идти | Что едет | Что не трогается |
+|---|---|---|---|
+| Исправили баг / добавили фичу | материнская E: → рабочая G: (`sync_to_work.bat`) | только код, документация, батники | профили/аккаунты на G:, рантайм, бэкапы, логи |
+| На рабочей выросли аккаунты (новые профили, обновились сессии) | рабочая G: → материнская E: (`sync_from_work.bat`) | только `profiles\` и `backups\`, слиянием **без удалений** | код на E: не перезаписывается, файлы на E: не удаляются |
 
-Правила:
+Типовой цикл: починили на материнской → закоммитили → `sync_to_work.bat` →
+работаете на G:. Аккаунты с G: время от времени тянете обратно
+`sync_from_work.bat` (браузер предварительно закрыть), чтобы материнская
+хранила актуальные профили как вторую копию.
 
-* зеркало на `robocopy /MIR`: что удалено в источнике, удаляется и в приёмнике;
-* **перед синхронизацией закрыть браузер Camoufox в обеих копиях** — занятые
-  файлы профиля (`cookies.sqlite` и т.п.) иначе могут не скопироваться;
-* никогда не синхронизируются `.git`, `.zwork`, `__pycache__`, `*.pyc`;
-* `-CodeOnly` — быстрый режим после правок кода: без `profiles/`, `python/`,
-  `camoufox_bin/`, `wheelhouse/`, `backups/`, `logs/`;
-* `-DryRun` — показать план (`robocopy /L`), ничего не менять.
+Полное зеркало (`sync_work.ps1 -Direction ToWork -Full`) — только для первичной
+выкладки на пустую копию: оно удаляет лишнее в приёмнике, включая новые профили.
+По умолчанию больше не используется. Никогда не синхронизируются `.git`
+(история — только на материнской), `.zwork`, `__pycache__`, `*.pyc`.
 
 Примеры:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\sync_work.ps1 -Direction ToWork -DryRun
-powershell -ExecutionPolicy Bypass -File .\sync_work.ps1 -Direction ToWork -CodeOnly
-powershell -ExecutionPolicy Bypass -File .\sync_work.ps1 -Direction FromWork
+powershell -ExecutionPolicy Bypass -File .\sync_work.ps1 -Direction ToWork            # код E: -> G:
+powershell -ExecutionPolicy Bypass -File .\sync_work.ps1 -Direction FromWork          # профили G: -> E: (слияние)
+powershell -ExecutionPolicy Bypass -File .\sync_work.ps1 -Direction ToWork -DryRun    # только план
+powershell -ExecutionPolicy Bypass -File .\sync_work.ps1 -Direction ToWork -Full      # полное зеркало (осторожно)
 ```
 
 ## Git
 
-* Репозиторий инициализирован в **локальной** копии (E:). Первый коммит —
-  только код и документация (`engine/`, `*.bat`, `sync_work.ps1`,
-  `requirements.txt`, `README.md`, `docs/`).
-* `.gitignore` исключает всё остальное осознанно:
-  `profiles/` (пароли прокси в открытом виде + живые сессии — главная причина),
-  `backups/` (те же секреты в незашифрованных ZIP),
-  `python/`, `camoufox_bin/`, `wheelhouse/` (рантайм на ~3 ГБ, восстанавливается
-  `setup_portable.bat`), `logs/`, `.zwork/`.
-* В рабочей копии `.git` не зеркалится: это снимок на момент первичной копии.
-  Коммиты делать в локальной копии; код расходится по файлам синхронизацией,
-  история — нет. Если рабочую копию позже понадобиться превратить в полноценный
-  клон, её `.git` пересоздаётся из локальной, а не синхронизируется.
-* `.gitattributes`: `*.bat`/`*.ps1` — CRLF (иначе cmd.exe выполняет батники
-  некорректно, см. [TEST-REPORT.md](TEST-REPORT.md)), остальной код — LF.
+* Репозиторий в **материнской** копии (E:). Коммиты — только там и только код/документация
+  (`engine/`, `*.bat`, `sync_work.ps1`, `requirements.txt`, `README.md`, `docs/`).
+* `.gitignore` исключает остальное осознанно: `profiles/` (пароли прокси + живые сессии),
+  `backups/` (те же секреты в незашифрованных ZIP), `python/`, `camoufox_bin/`,
+  `wheelhouse/` (рантайм восстанавливается `setup_portable.bat`), `logs/`, `.zwork/`.
+* В рабочей копии `.git` не синхронизируется: снимок на момент первичной копии.
+  Код расходится файлами через `sync_to_work.bat`, история — нет.
+* `.gitattributes`: `*.bat`/`*.ps1` — CRLF, остальной код — LF.
+  `sync_work.ps1` и `engine/setup_python.ps1` сохранены как UTF-8 **с BOM** —
+  иначе Windows PowerShell 5.1 ломается на русских строках.
 
 ## Проверка рабочей копии на G:
 
@@ -63,8 +61,8 @@ powershell -ExecutionPolicy Bypass -File .\sync_work.ps1 -Direction FromWork
 cd G:\brauzer_script
 python\python.exe engine\portable.py path   :: все пути — внутрь G:\brauzer_script
 python\python.exe engine\status.py          :: профили и прогресс todo.md
-python\python.exe engine\launcher.py profiles\acc_01 --close-after 30  :: живой запуск
+profiles\acc_01\start.bat                   :: живой запуск профиля
 ```
 
-Ожидается: `root`/`browser` указывают на G:, статус показывает `acc_01`,
-браузер открывается из `camoufox_bin\` без докачек и закрывается сам.
+Ожидается: `root`/`browser` указывают на G:, статус показывает профили,
+браузер открывается из `camoufox_bin\` без докачек.
