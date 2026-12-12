@@ -1,0 +1,10 @@
+# cmd.exe корректно выполняет .bat только с CRLF (см. docs/TEST-REPORT.md)
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+*.cmd text eol=crlf
+
+# Остальной текстовый код — LF, чтобы репозиторий не шумел переводами строк
+*.py text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.json text eol=lf

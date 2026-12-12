@@ -1,0 +1,280 @@
+"""Мастер создания профиля: папка, proxy.json, config.json, start.bat.
+
+Запуск интерактивно:      create_profile.bat
+Запуск без вопросов:      python engine\\create_profile.py --name acc_01 --proxy "http://1.2.3.4:8000:user:pass" --yes
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from engine import utils  # noqa: E402
+
+START_BAT_TEMPLATE = """@echo off
+chcp 65001 > nul
+cd /d "%~dp0" || exit /b 1
+"..\\..\\python\\python.exe" "..\\..\\engine\\launcher.py" "."
+if errorlevel 1 pause
+"""
+
+PROXY_HELP = (
+    "Форматы прокси:\n"
+    "  http://ip:port:login:password\n"
+    "  ip:port:login:password\n"
+    "  http://login:password@ip:port\n"
+    "  socks5://ip:port            (только без логина и пароля)\n"
+    "  пустая строка               (без прокси)"
+)
+
+
+TODO_TEMPLATE = """# Аккаунт Pinterest — чек-лист запуска
+
+Профиль: {name}
+Создан: {created_at}
+
+Отмечайте этапы по мере выполнения: `- [x]`. Сводный прогресс по всем
+аккаунтам показывает `status.bat`.
+
+## Этапы
+
+- [ ] 1. Прокси настроен и проверен (`check_all_proxies.bat` — OK)
+- [ ] 2. Выполнен вход в Pinterest (сессия хранится в `browser_data/`)
+- [ ] 3. Оформление профиля (аватар, имя, описание, ссылка)
+- [ ] 4. Прогрев аккаунта (просмотры, сохранения, подписки — без спама)
+- [ ] 5. Созданы доски под тематику аккаунта
+- [ ] 6. Готов к постингу (первые пины опубликованы, очередь настроена)
+
+## Заметки
+
+- Прокси: {proxy_note}
+- Действия и даты:
+  - 
+"""
+
+
+def make_todo_text(name: str, proxy_raw: str) -> str:
+    return TODO_TEMPLATE.format(
+        name=name,
+        created_at=datetime.now().isoformat(timespec="seconds"),
+        proxy_note="без прокси (прямое соединение)" if not (proxy_raw or "").strip() else "задан в proxy.json",
+    )
+
+
+def _default_config() -> Dict[str, Any]:
+    return {
+        "version": 1,
+        "os": "windows",
+        "window": [1366, 768],
+        "locale": "en-US",
+        "timezone": None,
+        "humanize": True,
+        "geoip": True,
+        "headless": False,
+        "start_url": "https://pinterest.com",
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+    }
+
+
+def _ask(prompt: str, default: str = "") -> str:
+    suffix = f" [{default}]" if default else ""
+    try:
+        answer = input(f"{prompt}{suffix}: ").strip()
+    except EOFError:
+        answer = ""
+    return answer or default
+
+
+def _ask_yes_no(prompt: str, default: bool = True) -> bool:
+    hint = "Y/n" if default else "y/N"
+    answer = _ask(f"{prompt} ({hint})").lower()
+    if not answer:
+        return default
+    return answer in ("y", "yes", "д", "да")
+
+
+def create_profile(
+    name: str,
+    proxy_raw: str,
+    *,
+    config_overrides: Optional[Dict[str, Any]] = None,
+    log: Optional[list] = None,
+) -> Path:
+    """Создаёт профиль. Возвращает путь к папке профиля."""
+    messages: List[str] = log if log is not None else []
+
+    profile_name = utils.validate_profile_name(name)
+    profile_dir = utils.PROFILES_DIR / profile_name
+    if profile_dir.exists():
+        raise utils.ProfileNameError(
+            f"Профиль «{profile_name}» уже существует: {profile_dir}. "
+            "Выберите другое имя или удалите папку вручную."
+        )
+
+    proxy = utils.parse_proxy(proxy_raw)  # валидация до создания файлов
+    config = _default_config()
+    if config_overrides:
+        config.update({k: v for k, v in config_overrides.items() if v is not None})
+
+    # 1. Папки
+    (profile_dir / utils.BROWSER_DATA_DIRNAME).mkdir(parents=True)
+    utils.PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+
+    # 2. proxy.json — хранится исходная строка и разобранный вид
+    proxy_payload: Dict[str, Any] = {"raw": (proxy_raw or "").strip()}
+    if proxy:
+        proxy_payload["server"] = proxy["server"]
+        proxy_payload["username"] = proxy.get("username", "")
+        proxy_payload["password"] = proxy.get("password", "")
+    else:
+        proxy_payload["server"] = ""
+    utils.atomic_write_json(profile_dir / utils.PROXY_FILENAME, proxy_payload)
+
+    # 3. config.json — зафиксированные параметры запуска
+    utils.atomic_write_json(profile_dir / utils.CONFIG_FILENAME, config)
+
+    # 4. start.bat — запуск в один клик
+    start_bat = profile_dir / utils.START_BAT_NAME
+    start_bat.write_text(START_BAT_TEMPLATE, encoding="utf-8", newline="\r\n")
+
+    # 5. todo.md — чек-лист запуска аккаунта
+    (profile_dir / "todo.md").write_text(
+        make_todo_text(profile_name, proxy_raw), encoding="utf-8", newline="\n"
+    )
+    messages.append(f"Чек-лист: {profile_dir / 'todo.md'}")
+
+    messages.append(f"Профиль создан: {profile_dir}")
+    messages.append(f"Прокси: {utils.mask_proxy(proxy)}")
+    return profile_dir
+
+
+def _print_security_warning() -> None:
+    print()
+    print("ВАЖНО О БЕЗОПАСНОСТИ")
+    print("  Папка profiles\\ содержит активные сессии аккаунтов и пароли прокси")
+    print("  в открытом виде (proxy.json). При переносе на флешке или в облако")
+    print("  упаковывайте её в шифрованный архив, например 7-Zip с паролем:")
+    print('    7z a -p -mhe=on profile_backup.7z profiles\\')
+    print("  Никому не передавайте папку профиля: вход в аккаунт уже выполнен.")
+    print()
+
+
+def _interactive() -> int:
+    print("Создание нового профиля Camoufox")
+    print("=" * 60)
+    name = ""
+    while True:
+        name = _ask("Имя профиля (папка в profiles, латиницей, без пробелов)")
+        try:
+            name = utils.validate_profile_name(name)
+        except utils.ProfileNameError as exc:
+            print(f"  [!] {exc}")
+            continue
+        if (utils.PROFILES_DIR / name).exists():
+            print(f"  [!] Профиль «{name}» уже существует — выберите другое имя.")
+            continue
+        break
+
+    print()
+    print(PROXY_HELP)
+    print()
+    proxy_raw = ""
+    while True:
+        proxy_raw = _ask("Прокси (Enter — без прокси)", "")
+        try:
+            utils.parse_proxy(proxy_raw)
+        except utils.ProxyError as exc:
+            print(f"  [!] {exc}")
+            continue
+        break
+
+    print()
+    os_name = _ask("Целевая ОС для отпечатка (windows/macos/linux)", "windows").lower()
+    if os_name not in ("windows", "macos", "linux"):
+        print("  [!] Неизвестная ОС — использую windows.")
+        os_name = "windows"
+    window = _ask("Размер окна, например 1366x768", "1366x768")
+    try:
+        width, height = (int(part) for part in window.lower().split("x", 1))
+    except ValueError:
+        print("  [!] Не разобрал размер окна — использую 1366x768.")
+        width, height = 1366, 768
+    locale = _ask("Локаль, например en-US", "en-US")
+    start_url = _ask("Стартовая страница", "https://pinterest.com")
+
+    overrides = {
+        "os": os_name,
+        "window": [width, height],
+        "locale": locale,
+        "start_url": start_url,
+    }
+    try:
+        profile_dir = create_profile(name, proxy_raw, config_overrides=overrides)
+    except (utils.PortableError, OSError) as exc:
+        print(f"[ОШИБКА] {exc}")
+        return 1
+
+    print()
+    print(f"Готово: {profile_dir}")
+    print(f"Запуск: {profile_dir / utils.START_BAT_NAME}")
+    _print_security_warning()
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Создание профиля Camoufox.")
+    parser.add_argument("--name", help="Имя профиля (папка в profiles/)")
+    parser.add_argument("--proxy", default="", help="Строка прокси; пусто — без прокси")
+    parser.add_argument("--os", dest="os_name", choices=["windows", "macos", "linux"])
+    parser.add_argument("--window", help="Размер окна, например 1366x768")
+    parser.add_argument("--locale", help="Локаль, например en-US")
+    parser.add_argument("--url", help="Стартовая страница")
+    parser.add_argument("--headless", action="store_true", help="Запускать без окна")
+    parser.add_argument("--no-geoip", action="store_true", help="Не подстраивать локаль/таймзону по IP")
+    parser.add_argument("--yes", action="store_true", help="Без подтверждения и предупреждений")
+    args = parser.parse_args(argv)
+
+    if not args.name:
+        return _interactive()
+
+    overrides: Dict[str, Any] = {
+        "os": args.os_name,
+        "locale": args.locale,
+        "start_url": args.url,
+    }
+    if args.window:
+        try:
+            width, height = (int(part) for part in args.window.lower().split("x", 1))
+            overrides["window"] = [width, height]
+        except ValueError:
+            print("[ОШИБКА] --window ожидает формат ШИРИНАxВЫСОТА, например 1366x768.")
+            return 2
+    if args.headless:
+        overrides["headless"] = True
+    if args.no_geoip:
+        overrides["geoip"] = False
+
+    try:
+        profile_dir = create_profile(args.name, args.proxy, config_overrides=overrides)
+    except utils.ProxyError as exc:
+        print(f"[ОШИБКА ПРОКСИ] {exc}")
+        return 3
+    except (utils.PortableError, OSError) as exc:
+        print(f"[ОШИБКА] {exc}")
+        return 1
+
+    print(f"Профиль создан: {profile_dir}")
+    print(f"Запуск: {profile_dir / utils.START_BAT_NAME}")
+    if not args.yes:
+        _print_security_warning()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

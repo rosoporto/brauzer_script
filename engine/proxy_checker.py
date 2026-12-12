@@ -1,0 +1,210 @@
+"""Проверка прокси профилей: выходной IP, задержка, доступность Pinterest.
+
+Вызывается:
+  * из launcher.py перед запуском браузера (недоступный прокси = стоп);
+  * как отдельный CLI: один профиль или все профили из profiles/.
+
+Пароли никогда не печатаются: используется utils.mask_proxy.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from urllib.parse import quote, urlparse
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from engine import utils  # noqa: E402
+
+IP_URL = "https://api.ipify.org"
+PINTEREST_URL = "https://pinterest.com"
+DEFAULT_TIMEOUT = 7
+
+
+def _requests_proxies(proxy: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
+    if not proxy:
+        return None
+    server = proxy.get("server", "")
+    username = proxy.get("username") or ""
+    password = proxy.get("password") or ""
+    if username:
+        parsed = urlparse(server)
+        auth = quote(username, safe="")
+        if password:
+            auth += ":" + quote(password, safe="")
+        server = f"{parsed.scheme}://{auth}@{parsed.netloc}{parsed.path}"
+    return {"http": server, "https": server}
+
+
+def _describe_error(exc: Exception) -> str:
+    text = utils.mask_text(str(exc))
+    if "407" in text:
+        return (
+            "Прокси отклонил авторизацию (407 Proxy Authentication Required). "
+            "Проверьте логин/пароль в proxy.json."
+        )
+    return text
+
+
+def check_proxy(
+    proxy: Optional[Dict[str, str]],
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    logger=None,
+) -> Dict[str, Any]:
+    """Проверяет прокси (или прямое соединение, если proxy is None).
+
+    Возвращает: {"ok", "exit_ip", "latency_ms", "pinterest_status", "error", "proxy"}.
+    ok=True только если получены и выходной IP, и ответ от Pinterest
+    (любой HTTP-ответ, кроме 407, считается «Pinterest отвечает»).
+    """
+    import requests
+
+    result: Dict[str, Any] = {
+        "ok": False,
+        "exit_ip": None,
+        "latency_ms": None,
+        "pinterest_status": None,
+        "error": None,
+        "proxy": utils.mask_proxy(proxy),
+        "direct": proxy is None,
+    }
+
+    session = requests.Session()
+    session.trust_env = False  # окружение хоста не должно подмешивать свои прокси
+    proxies = _requests_proxies(proxy)
+
+    try:
+        started = time.monotonic()
+        resp = session.get(IP_URL, proxies=proxies, timeout=timeout)
+        result["latency_ms"] = round((time.monotonic() - started) * 1000)
+        if resp.status_code == 407:
+            result["error"] = _describe_error(Exception("407 Proxy Authentication Required"))
+            return result
+        resp.raise_for_status()
+        result["exit_ip"] = resp.text.strip()
+    except Exception as exc:  # requests.RequestException и др.
+        result["error"] = _describe_error(exc)
+        if logger:
+            logger.warning("Проверка прокси: не получен выходной IP (%s)", result["error"])
+        return result
+
+    try:
+        head = session.head(
+            PINTEREST_URL,
+            proxies=proxies,
+            timeout=timeout,
+            allow_redirects=False,
+        )
+        result["pinterest_status"] = head.status_code
+        if head.status_code == 407:
+            result["error"] = _describe_error(Exception("407 Proxy Authentication Required"))
+            return result
+    except Exception as exc:
+        result["error"] = _describe_error(exc)
+        if logger:
+            logger.warning("Проверка прокси: Pinterest недоступен (%s)", result["error"])
+        return result
+
+    result["ok"] = True
+    if logger:
+        mode = "прямое соединение" if proxy is None else f"прокси {utils.mask_proxy(proxy)}"
+        logger.info(
+            "Проверка сети OK (%s): IP %s, %s мс, Pinterest HTTP %s",
+            mode, result["exit_ip"], result["latency_ms"], result["pinterest_status"],
+        )
+    return result
+
+
+def check_profile(profile_dir: Path, timeout: float = DEFAULT_TIMEOUT) -> Dict[str, Any]:
+    try:
+        proxy = utils.load_proxy(profile_dir)
+    except utils.PortableError as exc:
+        return {
+            "profile": profile_dir.name,
+            "proxy": "ошибка proxy.json",
+            "ok": False,
+            "exit_ip": None,
+            "latency_ms": None,
+            "pinterest_status": None,
+            "error": str(exc),
+            "direct": False,
+        }
+    result = check_proxy(proxy, timeout=timeout)
+    result["profile"] = profile_dir.name
+    return result
+
+
+def format_result(result: Dict[str, Any]) -> str:
+    status = "OK" if result.get("ok") else "FAIL"
+    latency = f"{result['latency_ms']} мс" if result.get("latency_ms") is not None else "—"
+    return (
+        f"{result.get('profile', '-')}: {status} | прокси {result.get('proxy', '—')} | "
+        f"IP {result.get('exit_ip') or '—'} | задержка {latency} | "
+        f"Pinterest HTTP {result.get('pinterest_status') or '—'}"
+        + (f" | ОШИБКА: {result['error']}" if result.get("error") else "")
+    )
+
+
+def iter_profiles() -> List[Path]:
+    if not utils.PROFILES_DIR.exists():
+        return []
+    return sorted(p for p in utils.PROFILES_DIR.iterdir() if p.is_dir())
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Проверка прокси профилей: выходной IP и доступность Pinterest."
+    )
+    parser.add_argument("profile", nargs="?", help="Папка профиля или имя из profiles/")
+    parser.add_argument("--all", action="store_true", help="Проверить все профили в profiles/")
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="Таймаут, сек (по умолчанию 7)")
+    args = parser.parse_args(argv)
+
+    if args.all:
+        profiles = iter_profiles()
+        if not profiles:
+            print("Профили не найдены в profiles/")
+            return 1
+        print(f"{'Профиль':<16} {'Статус':<7} {'Прокси':<38} {'Выходной IP':<16} {'Задержка':<10} Pinterest")
+        print("-" * 104)
+        failures = 0
+        for profile_dir in profiles:
+            result = check_profile(profile_dir, timeout=args.timeout)
+            if not result["ok"]:
+                failures += 1
+            print(
+                f"{result['profile']:<16} {'OK' if result['ok'] else 'FAIL':<7} "
+                f"{str(result.get('proxy', '—'))[:37]:<38} "
+                f"{str(result.get('exit_ip') or '—'):<16} "
+                f"{(str(result['latency_ms']) + ' мс') if result.get('latency_ms') is not None else '—':<10} "
+                f"{result.get('pinterest_status') or '—'}"
+            )
+            if result.get("error"):
+                print(f"                   ошибка: {result['error']}")
+        print()
+        print(f"Итого: проверено {len(profiles)}, недоступно {failures}.")
+        return 1 if failures else 0
+
+    if not args.profile:
+        parser.print_help()
+        return 2
+
+    candidate = Path(args.profile)
+    profile_dir = candidate if candidate.exists() else utils.PROFILES_DIR / args.profile
+    if not profile_dir.is_dir():
+        print(f"[ОШИБКА] Профиль не найден: {args.profile}")
+        return 2
+
+    result = check_profile(profile_dir, timeout=args.timeout)
+    print(format_result(result))
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
