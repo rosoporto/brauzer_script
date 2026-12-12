@@ -1,4 +1,4 @@
-# Разворачивает Windows Embeddable Python в <корень проекта>\python.
+﻿# Разворачивает Windows Embeddable Python в <корень проекта>\python.
 # Идемпотентен: если python\python.exe уже есть, ничего не скачивает.
 # Вызывается из setup_portable.bat, но можно запустить и отдельно:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File engine\setup_python.ps1

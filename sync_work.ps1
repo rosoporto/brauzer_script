@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     Синхронизация локальной копии проекта (E:) и рабочей копии на G:.
