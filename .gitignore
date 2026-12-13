@@ -18,6 +18,10 @@
 /camoufox_bin/
 /wheelhouse/
 
+# --- uv: бинарь менеджера в проекте (рантайм, скачивается в tools\), сам проект на uv (pyproject.toml/uv.lock) коммитится ---
+/tools/uv.exe
+/tools/uvx.exe
+
 # --- Служебное ---
 .zwork/
 __pycache__/

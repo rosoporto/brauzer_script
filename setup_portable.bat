@@ -21,6 +21,9 @@ set "PYTHONUSERBASE="
 set "PIP_USER="
 set "PIP_TARGET="
 set "PIP_PREFIX="
+set "VIRTUAL_ENV="
+set "UV_PYTHON="
+set "UV_PROJECT_ENVIRONMENT="
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
 
@@ -53,9 +56,28 @@ if not errorlevel 1 if "%UPGRADE%"=="0" (
     goto :packages_ok
 )
 
+rem Пакетами управляет uv (pyproject.toml + uv.lock — источник версий,
+rem requirements.txt — экспорт для portable-установщика). Если uv есть
+rem (tools\uv.exe в проекте или uv в PATH) — ставим через него в
+rem python\Lib\site-packages офлайн из wheelhouse; нет uv / не вышло — pip.
+set "UV_EXE="
+if exist "tools\uv.exe" set "UV_EXE=tools\uv.exe"
+if not defined UV_EXE (
+    where uv >nul 2>&1 && set "UV_EXE=uv"
+)
+if defined UV_EXE (
+    echo        ставлю зависимости через uv ^(%UV_EXE%^)
+    if exist "wheelhouse\*.whl" (
+        "%UV_EXE%" pip install --python python\python.exe --no-python-downloads --no-index --find-links wheelhouse -r requirements.txt
+    ) else (
+        "%UV_EXE%" pip install --python python\python.exe --no-python-downloads -r requirements.txt
+    )
+    if not errorlevel 1 goto :packages_ok
+    echo        [!] uv не справился — пробую pip
+)
 set "PIP_ARGS=--no-warn-script-location --disable-pip-version-check"
 if exist "wheelhouse\*.whl" set "PIP_ARGS=%PIP_ARGS% --no-index --find-links wheelhouse"
-echo        ставлю зависимости из requirements.txt
+echo        ставлю зависимости из requirements.txt через pip
 python\python.exe -m pip install %PIP_ARGS% -r requirements.txt
 if errorlevel 1 (
     echo        [!] Не удалось установить пакеты.

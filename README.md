@@ -165,6 +165,12 @@ python\python.exe engine\portable.py path     :: фактические пути
 Версии зафиксированы: Python 3.12.10, `camoufox==0.5.9`, `playwright==1.62.0`,
 `maxminddb==3.3.0`, браузер `158.0.1-beta.41-2644bd14` (см. `requirements.txt`).
 
+Зависимости управляются через **uv**: `pyproject.toml` + `uv.lock` — источник версий,
+`requirements.txt` — экспорт для portable-установщика. `setup_portable.bat` ставит пакеты
+через `tools\uv.exe` в `python\Lib\site-packages` (офлайн из `wheelhouse/`),
+если uv отсутствует — fallback на pip. Рантайм остаётся embeddable `python/` внутри
+проекта, а не `.venv`: venv привязан к абсолютным путям и ломает портативность папки.
+
 `engine/portable.py` подменяет внутренние константы camoufox (`INSTALL_DIR`, пути GeoIP)
 и `maxminddb.open_database`, поэтому **обновление camoufox требует проверки патчей**:
 после смены версии запустите `setup_portable.bat --upgrade` и один тестовый профиль с
