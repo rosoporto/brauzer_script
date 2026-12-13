@@ -96,9 +96,11 @@ git status --short                            # дерево должно быт
 Защитные свойства (опираться на них, не обходить без причины):
 - `sync_to_work` перед отправкой ищет на рабочей файлы кода новее парных на E:
   (признак хотфикса) и **останавливается со списком**, а не затирает их. Обход — `-Force`.
-  Ограничение guard'а: видит только расширения `.py/.ps1/.bat/.md/.txt` (+ `.gitignore`/`.gitattributes`)
-  и только файлы с парой на материнской; `pyproject.toml`/`uv.lock` им не защищены (их
-  сверяет `check_uv.bat`), режимы `-Full` guard обходит без `-Force`, `-DryRun` — только предупреждает.
+  Ограничение guard'а: видит только расширения `.py/.ps1/.bat/.md/.txt/.toml/.lock`
+  (+ `.gitignore`/`.gitattributes`/`.python-version`); файлы с парой на материнской
+  сравниваются по времени+хэшу, файлы без пары считаются хотфиксом и тоже блокируют
+  отправку. Режимы `-Full` guard обходит без `-Force`, `-DryRun` только предупреждает
+  и ничего не создаёт на диске.
 - Смена буквы диска рабочей копии не ломает sync: копия ищется сканированием дисков
   (`brauzer_script` с `engine\launcher.py`) и по месту запуска скрипта; вручную —
   `sync_to_work.bat H:\brauzer_script` (пробрасывается в `-WorkPath`). Подробно:
@@ -135,7 +137,7 @@ PowerShell 5.1 без BOM читает UTF-8 как ANSI и ломается н�
 | `engine/utils.py` | Общее: пути от корня проекта, исключения (`PortableError`…), логи с ротацией, маскировка паролей (`mask_proxy` → `http://user:***@ip:port`), атомарный JSON, парсер прокси `parse_proxy`, валидация имён профилей, OS-блокировка профиля (`ProfileLock`, msvcrt) |
 | `engine/create_profile.py` | Мастер профиля: валидация имени, `proxy.json`/`config.json`/`todo.md`/`start.bat`. CLI `--name/--proxy/--window/--locale/--headless/--no-geoip/--yes` |
 | `engine/proxy_checker.py` | Проверка прокси: выходной IP (ipify), задержка, HEAD на Pinterest, таймаут 7 с. Недоступный прокси/407 прерывает запуск (exit 5). `check_all_proxies.bat` — сводная таблица по всем профилям |
-| `engine/backup.py` | `backups/backup_<дата>.zip`: только критичное (`proxy.json`, `config.json`, `todo.md`, `cookies.sqlite*` через sqlite backup API, `logins.json`, `key4.db`, `prefs.js`, `storage/default/`); кэш и краши не попадают. **Архив не шифруется** |
+| `engine/backup.py` | `backups/backup_<дата>.zip`: только критичное (`proxy.json`, `config.json`, `todo.md`, `cookies.sqlite*` через sqlite backup API, `logins.json`, `key4.db`, `prefs.js`, `storage/default/`) + `manifest.json` со статусами файлов; кэш и краши не попадают. Частичная копия (пропуски/degraded) — exit 3, не «успех». **Архив не шифруется** |
 | `engine/status.py` | Статус: прокси (маскированно), есть ли сессия (`cookies.sqlite`), прогресс `todo.md` (N/6). `status.bat` |
 | `engine/setup_python.ps1` | Разворачивание portable Python (вызывается из `setup_portable.bat`) |
 | `engine/ensure_uv.ps1` | Докачка закреплённого uv (версия + sha256 zip в скрипте) в `tools\uv.exe`, если отсутствует; вызов из `setup_portable.bat` перед установкой пакетов |
@@ -199,6 +201,16 @@ python\python.exe engine\launcher.py profiles\<имя> --close-after 30   # smok
 
 Офлайн/без сети профиль стартует без GeoIP-подстройки (lookup упал → повтор без geoip);
 первый запуск нового профиля может занимать до 1–2 мин (генерация отпечатка).
+
+### Коды возврата (спецификация)
+
+| Команда | 0 | Прочие |
+|---|---|---|
+| `launcher.py` | штатно (окно закрыто / `--close-after`) | `2` профиль не найден, `3` занят/конфигурация, `4` нет браузера, `5` прокси недоступен |
+| `backup.py` / `backup.bat` | полная копия | `3` частичная (manifest.json в архиве), `1` не создан/integrity, `2` профиль не найден |
+| `create_profile.py` | создан | `1` ошибка, `2` плохой `--window`, `3` ошибка прокси |
+| `check_env.py` / `check_env.bat` | окружение == requirements.txt | `1` расхождения (список) |
+| `check_uv_lock.ps1` / `check_uv.bat` | lock+export == requirements.txt | `1` дрейф, `2` uv не найден |
 
 ## 7. Типовые задачи — готовые рецепты
 
