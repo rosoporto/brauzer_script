@@ -184,17 +184,17 @@ Write-Host ""
 
 # --- Защита ToWork от затирания хотфиксов, сделанных прямо на рабочей копии ---
 if ($Direction -eq 'ToWork' -and -not $Full) {
-    $CodeExtensions = @('.py', '.ps1', '.bat', '.md', '.txt')
+    $CodeExtensions = @('.py', '.ps1', '.bat', '.md', '.txt', '.toml', '.lock')
     $Hotfixes = @()
     $WorkCodeFiles = Get-ChildItem -LiteralPath $WorkResolved -Recurse -File -ErrorAction SilentlyContinue |
         Where-Object {
-            $_.FullName -notmatch '\\(profiles|python|camoufox_bin|wheelhouse|backups|logs|\.git|\.zwork|__pycache__)\\' -and
-            ($CodeExtensions -contains $_.Extension.ToLower() -or $_.Name -in @('.gitignore', '.gitattributes'))
+            $_.FullName -notmatch '\\(profiles|python|camoufox_bin|wheelhouse|backups|logs|rewies|\.git|\.zwork|__pycache__)\\' -and
+            ($CodeExtensions -contains $_.Extension.ToLower() -or $_.Name -in @('.gitignore', '.gitattributes', '.python-version'))
         }
     foreach ($WorkFile in $WorkCodeFiles) {
         $Relative = $WorkFile.FullName.Substring($WorkResolved.Length).TrimStart('\')
         $MotherFile = Join-Path $MotherPath $Relative
-        if (-not (Test-Path -LiteralPath $MotherFile)) { continue }
+        if (-not (Test-Path -LiteralPath $MotherFile)) { $Hotfixes += "$Relative (только на рабочей копии)"; continue }
         $MotherItem = Get-Item -LiteralPath $MotherFile
         if ($WorkFile.LastWriteTime -gt $MotherItem.LastWriteTime.AddSeconds(2)) {
             if ((Get-FileHash -LiteralPath $WorkFile.FullName).Hash -ne (Get-FileHash -LiteralPath $MotherFile).Hash) {
@@ -203,7 +203,7 @@ if ($Direction -eq 'ToWork' -and -not $Full) {
         }
     }
     if ($Hotfixes.Count -gt 0) {
-        Write-Host "ВНИМАНИЕ: на рабочей копии есть файлы кода новее, чем на материнской (возможный хотфикс):" -ForegroundColor Yellow
+        Write-Host "ВНИМАНИЕ: на рабочей копии есть код, отсутствующий на материнской или новее парных файлов (возможный хотфикс):" -ForegroundColor Yellow
         $Hotfixes | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }
         if ($DryRun) {
             Write-Host "Dry-run: блокировки нет, но перед настоящим ToWork забери хотфикс: -Direction FromWork -CodeMerge`n" -ForegroundColor DarkYellow
@@ -242,7 +242,7 @@ if ($UseMirror) {
             Write-Host "Пропуск (нет на источнике): $SrcSub" -ForegroundColor DarkGray
             continue
         }
-        if (-not (Test-Path -LiteralPath $DstSub -PathType Container)) {
+        if (-not $DryRun -and -not (Test-Path -LiteralPath $DstSub -PathType Container)) {
             New-Item -ItemType Directory -Path $DstSub -Force | Out-Null
         }
         Write-Host "Слияние: $SrcSub -> $DstSub" -ForegroundColor Cyan
