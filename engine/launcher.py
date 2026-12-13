@@ -103,154 +103,198 @@ def _is_busy_error(exc: BaseException) -> bool:
     return any(marker in text for marker in _BUSY_MARKERS)
 
 
+_GEOIP_ERROR_MARKERS = (
+    "geoip",
+    "maxmind",
+    "mmdb",
+    "geoip2",
+    "geolocation",
+    "ip-api",
+    "ipify",
+    "ipinfo",
+)
+
+
+def _is_geoip_error(exc: BaseException) -> bool:
+    """Похоже ли исключение именно на сбой GeoIP-lookup (а не на любую ошибку запуска)."""
+    text = str(exc).lower()
+    return any(marker in text for marker in _GEOIP_ERROR_MARKERS)
+
+
 def run(profile_arg: str, url_override: Optional[str] = None, close_after: int = 0) -> int:
-    profile_dir = _resolve_profile(profile_arg)
+    try:
+        profile_dir = _resolve_profile(profile_arg)
+    except utils.PortableError as exc:
+        print(f"[ОШИБКА] {exc}")
+        return 2
     if not profile_dir.is_dir():
         print(f"[ОШИБКА] Папка профиля не найдена: {profile_dir}")
         return 2
 
     logger = utils.setup_logging(profile_dir.name)
     lock = utils.ProfileLock(profile_dir, logger)
-
-    try:
-        config = _load_config(profile_dir, logger)
-        proxy = utils.load_proxy(profile_dir)
-        logger.info("Прокси: %s", utils.mask_proxy(proxy))
-        logger.info(
-            "Конфигурация: os=%s, window=%s, locale=%s, geoip=%s, humanize=%s",
-            config.get("os"),
-            config.get("window"),
-            config.get("locale"),
-            config["geoip"],
-            config["humanize"],
-        )
-
-        utils.check_browser_lock(profile_dir, logger)
-        lock.acquire()
-    except utils.PortableError as exc:
-        lock.release()
-        print(f"[ОШИБКА] {exc}")
-        logger.error("Остановка: %s", exc)
-        return 3
-
-    runtime = portable.install_runtime(logger)
-
-    # Проверяем прокси ДО запуска браузера: недоступный прокси = стоп.
-    # Без прокси проверяем прямое соединение (только предупреждение при сбое:
-    # браузер может открывать локальные страницы и при отсутствии сети).
-    check = proxy_checker.check_proxy(proxy, logger=logger)
-    if check["ok"]:
-        kind = "прямое соединение" if proxy is None else f"прокси {utils.mask_proxy(proxy)}"
-        print(
-            f"Сеть OK ({kind}): выходной IP {check['exit_ip']}, "
-            f"задержка {check['latency_ms']} мс, Pinterest HTTP {check['pinterest_status']}"
-        )
-    elif proxy:
-        print(f"[ОШИБКА] Прокси недоступен: {utils.mask_proxy(proxy)}")
-        print(f"          {check['error']}")
-        print("          Запуск браузера отменён. Проверьте прокси: check_all_proxies.bat")
-        logger.error("Проверка прокси провалена, запуск отменён: %s", check["error"])
-        lock.release()
-        return 5
-    else:
-        print(f"[ВНИМАНИЕ] Прямое соединение не отвечает: {check['error']}")
-        print("           Продолжаю запуск без проверки сети.")
-        logger.warning("Прямое соединение недоступно (%s) — продолжаем", check["error"])
-
-    browser_path = portable.find_browser()
-    if not browser_path:
-        print(
-            "[ОШИБКА] Браузер Camoufox не найден в camoufox_bin\\browsers.\n"
-            "Запустите setup_portable.bat (при наличии интернета) — он скачает браузер\n"
-            "внутрь проекта."
-        )
-        logger.error("camoufox.exe отсутствует в %s", utils.CAMOUFOX_BIN)
-        lock.release()
-        return 4
-
-    start_url = url_override or config["start_url"]
     exit_code = 0
-    context = None
-
-    from camoufox.sync_api import Camoufox  # импорт после применения патчей
+    exit_reason = "не запускался"
 
     try:
         try:
-            camoufox_cm = Camoufox(**_launch_kwargs(profile_dir, config, proxy, browser_path, config["geoip"]))
-            browser = camoufox_cm.__enter__()
-        except Exception as exc:
-            if _is_busy_error(exc) and "user data directory" in str(exc).lower():
-                print(
-                    "[ОШИБКА] Профиль уже запущен в другом окне.\n"
-                    "Закройте окно браузера этого профиля и попробуйте снова."
-                )
-                logger.error("user_data_dir занят: %s", exc)
-                return 3
-            # GeoIP-запрос идёт в сеть: в офлайне запуск должен продолжиться без него.
-            if config["geoip"]:
-                logger.warning("Запуск с geoip=True не удался (%s) — повтор без GeoIP", exc)
-                print("[ВНИМАНИЕ] Не удалось определить геолокацию по IP (нет сети?) — "
-                      "запускаю без GeoIP.")
-                camoufox_cm = Camoufox(
-                    **_launch_kwargs(profile_dir, config, proxy, browser_path, False)
-                )
-                browser = camoufox_cm.__enter__()
-            else:
-                raise
+            config = _load_config(profile_dir, logger)
+            proxy = utils.load_proxy(profile_dir)
+            logger.info("Прокси: %s", utils.mask_proxy(proxy))
+            logger.info(
+                "Конфигурация: os=%s, window=%s, locale=%s, geoip=%s, humanize=%s",
+                config.get("os"),
+                config.get("window"),
+                config.get("locale"),
+                config["geoip"],
+                config["humanize"],
+            )
+            utils.check_browser_lock(profile_dir, logger)
+            lock.acquire()
+        except utils.PortableError as exc:
+            exit_code = 3
+            exit_reason = f"ошибка подготовки: {exc}"
+            print(f"[ОШИБКА] {exc}")
+            logger.error("Остановка: %s", exc)
+            return exit_code
 
-        context = browser
-        # persistent_context уже создаёт стартовую вкладку: new_page() давал
-        # второе пустое окно, поэтому переиспользуем существующую.
-        page = context.pages[0] if context.pages else context.new_page()
-        logger.info("Открываю стартовую страницу: %s", start_url)
+        portable.install_runtime(logger)
+
+        # Проверяем прокси ДО запуска браузера: недоступный прокси = стоп.
+        # Без прокси проверяем прямое соединение (только предупреждение при сбое:
+        # браузер может открывать локальные страницы и при отсутствии сети).
+        check = proxy_checker.check_proxy(proxy, logger=logger)
+        if check["ok"]:
+            kind = "прямое соединение" if proxy is None else f"прокси {utils.mask_proxy(proxy)}"
+            print(
+                f"Сеть OK ({kind}): выходной IP {check['exit_ip']}, "
+                f"задержка ipify {check['latency_ms']} мс, Pinterest HTTP {check['pinterest_status']}"
+            )
+        elif proxy:
+            exit_code = 5
+            exit_reason = f"проверка прокси провалена: {check['error']}"
+            print(f"[ОШИБКА] Прокси недоступен: {utils.mask_proxy(proxy)}")
+            print(f"          {check['error']}")
+            print("          Запуск браузера отменён. Проверьте прокси: check_all_proxies.bat")
+            logger.error("Проверка прокси провалена, запуск отменён: %s", check["error"])
+            return exit_code
+        else:
+            print(f"[ВНИМАНИЕ] Прямое соединение не отвечает: {check['error']}")
+            print("           Продолжаю запуск без проверки сети.")
+            logger.warning("Прямое соединение недоступно (%s) — продолжаем", check["error"])
+
+        browser_path = portable.find_browser()
+        if not browser_path:
+            exit_code = 4
+            exit_reason = "браузер Camoufox не найден в camoufox_bin"
+            print(
+                "[ОШИБКА] Браузер Camoufox не найден в camoufox_bin\\browsers.\n"
+                "Запустите setup_portable.bat (при наличии интернета) — он скачает браузер\n"
+                "внутрь проекта."
+            )
+            logger.error("camoufox.exe отсутствует в %s", utils.CAMOUFOX_BIN)
+            return exit_code
+
+        start_url = url_override or config["start_url"]
+        from camoufox.sync_api import Camoufox  # импорт после применения патчей
+
+        # Ручной enter/exit нужен из-за ретрая без GeoIP; выход симметричен
+        # входу и всегда в finally ниже (флаг cm_entered).
+        camoufox_cm = None
+        context = None
+        cm_entered = False
         try:
-            if start_url != "about:blank":  # вкладка и так на about:blank
-                page.goto(start_url, wait_until="domcontentloaded", timeout=90000)
-        except Exception as exc:
-            logger.warning("Стартовая страница не открылась (%s) — окно остаётся открытым", exc)
-            print(f"[ВНИМАНИЕ] Стартовая страница не открылась: {exc}")
-
-        print(f"Профиль «{profile_dir.name}» запущен. Прокси: {utils.mask_proxy(proxy)}")
-        print("Закройте окно браузера, чтобы завершить сессию и сохранить куки.")
-
-        # Держим процесс, пока открыто хотя бы одно окно.
-        deadline = time.time() + close_after if close_after else None
-        while True:
             try:
-                if not context.pages:
-                    break
-                if deadline and time.time() >= deadline:
-                    logger.info("Сработало автозакрытие (--close-after %s c)", close_after)
-                    break
-                context.pages[0].wait_for_timeout(1000)
-            except Exception:
-                # Браузер закрыли — контекст уже не отвечает.
-                break
-        logger.info("Окно браузера закрыто пользователем")
-    except utils.PortableError as exc:
-        print(f"[ОШИБКА] {exc}")
-        logger.error("Ошибка профиля: %s", exc)
-        exit_code = 3
-    except KeyboardInterrupt:
-        print("\nПрервано пользователем — закрываю профиль.")
-        logger.info("Прерывание с клавиатуры")
-    except Exception as exc:
-        exit_code = 1
-        print(f"[ОШИБКА] Не удалось запустить браузер: {utils.mask_text(str(exc))}")
-        logger.error("Сбой запуска: %s", utils.mask_text(str(exc)))
-        logger.error("Трассировка:", exc_info=exc)
-    finally:
-        if context is not None:
-            try:
-                context.close()
-                logger.info("Контекст закрыт, куки сохранены в %s", profile_dir / utils.BROWSER_DATA_DIRNAME)
+                camoufox_cm = Camoufox(**_launch_kwargs(profile_dir, config, proxy, browser_path, config["geoip"]))
+                context = camoufox_cm.__enter__()
+                cm_entered = True
             except Exception as exc:
-                logger.warning("Контекст закрылся с ошибкой: %s", exc)
+                if _is_busy_error(exc) and "user data directory" in str(exc).lower():
+                    exit_code = 3
+                    exit_reason = "профиль уже запущен в другом окне"
+                    print(
+                        "[ОШИБКА] Профиль уже запущен в другом окне.\n"
+                        "Закройте окно браузера этого профиля и попробуйте снова."
+                    )
+                    logger.error("user_data_dir занят: %s", exc)
+                    return exit_code
+                # Ретрай без GeoIP — только при ошибке, похожей именно на GeoIP-lookup.
+                # Прочие причины (библиотека, конфиг, процесс) всплывают как есть.
+                if config["geoip"] and _is_geoip_error(exc):
+                    logger.warning("Запуск с geoip=True не удался (%s) — повтор без GeoIP", exc)
+                    print("[ВНИМАНИЕ] Не удалось определить геолокацию по IP (нет сети?) — "
+                          "запускаю без GeoIP.")
+                    camoufox_cm = Camoufox(
+                        **_launch_kwargs(profile_dir, config, proxy, browser_path, False)
+                    )
+                    context = camoufox_cm.__enter__()
+                    cm_entered = True
+                else:
+                    raise
+
+            # persistent_context уже создаёт стартовую вкладку: new_page() давал
+            # второе пустое окно, поэтому переиспользуем существующую.
+            page = context.pages[0] if context.pages else context.new_page()
+            logger.info("Открываю стартовую страницу: %s", start_url)
+            try:
+                if start_url != "about:blank":  # вкладка и так на about:blank
+                    page.goto(start_url, wait_until="domcontentloaded", timeout=90000)
+            except Exception as exc:
+                logger.warning("Стартовая страница не открылась (%s) — окно остаётся открытым", exc)
+                print(f"[ВНИМАНИЕ] Стартовая страница не открылась: {exc}")
+
+            print(f"Профиль «{profile_dir.name}» запущен. Прокси: {utils.mask_proxy(proxy)}")
+            print("Закройте окно браузера, чтобы завершить сессию и сохранить куки.")
+
+            # Держим процесс, пока открыто хотя бы одно окно.
+            exit_reason = "окно браузера закрыто пользователем"
+            deadline = time.time() + close_after if close_after else None
+            while True:
+                try:
+                    if not context.pages:
+                        break
+                    if deadline and time.time() >= deadline:
+                        exit_reason = f"сработало автозакрытие (--close-after {close_after} c)"
+                        logger.info(exit_reason)
+                        break
+                    context.pages[0].wait_for_timeout(1000)
+                except Exception:
+                    # Браузер закрыли — контекст уже не отвечает.
+                    exit_reason = "контекст закрылся во время ожидания (окно закрыто)"
+                    break
+            logger.info(exit_reason)
+        except utils.PortableError as exc:
+            exit_code = 3
+            exit_reason = f"ошибка профиля: {exc}"
+            print(f"[ОШИБКА] {exc}")
+            logger.error("Ошибка профиля: %s", exc)
+        except KeyboardInterrupt:
+            exit_reason = "прервано пользователем (Ctrl+C)"
+            print("\nПрервано пользователем — закрываю профиль.")
+            logger.info(exit_reason)
+        except Exception as exc:
+            exit_code = 1
+            exit_reason = f"сбой запуска браузера: {exc}"
+            print(f"[ОШИБКА] Не удалось запустить браузер: {utils.mask_text(str(exc))}")
+            logger.error("Сбой запуска: %s", utils.mask_text(str(exc)))
+            logger.error("Трассировка:", exc_info=exc)
+        finally:
+            if context is not None:
+                try:
+                    context.close()
+                    logger.info("Контекст закрыт, куки сохранены в %s", profile_dir / utils.BROWSER_DATA_DIRNAME)
+                except Exception as exc:
+                    logger.warning("Контекст закрылся с ошибкой: %s", exc)
+            if cm_entered and camoufox_cm is not None:
+                try:
+                    camoufox_cm.__exit__(None, None, None)
+                except Exception as exc:
+                    logger.warning("Контекстный менеджер закрылся с ошибкой: %s", exc)
+    finally:
         lock.release()
-        logger.info("Завершение работы профиля %s (код %s)", profile_dir.name, exit_code)
+        logger.info("Завершение работы профиля %s (код %s, причина: %s)", profile_dir.name, exit_code, exit_reason)
 
     return exit_code
-
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(

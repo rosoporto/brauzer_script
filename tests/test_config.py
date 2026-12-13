@@ -84,5 +84,13 @@ class TransactionalCreateTest(CreateProfileValidationTest):
         self.assertTrue((profile / "config.json").exists())
 
 
+class MissingProfileTest(unittest.TestCase):
+    def test_missing_profile_is_controlled_exit_2(self):
+        # Раньше _resolve_profile() стоял до try — ConfigError улетал трейсбеком.
+        with mock.patch.object(utils, "PROFILES_DIR", Path(tempfile.gettempdir()) / "no_such_profiles_dir_xyz"):
+            code = launcher.run("definitely_missing_profile_xyz")
+        self.assertEqual(code, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
