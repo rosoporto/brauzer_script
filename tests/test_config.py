@@ -64,5 +64,25 @@ class CreateProfileValidationTest(unittest.TestCase):
         self.assertNotIn("timezone", data)
 
 
+class TransactionalCreateTest(CreateProfileValidationTest):
+    def test_failure_midway_leaves_no_profile(self):
+        real_write = utils.atomic_write_json
+        calls = {"n": 0}
+
+        def flaky(path, data):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("simulated disk failure")
+            return real_write(path, data)
+
+        with mock.patch.object(utils, "atomic_write_json", flaky):
+            with self.assertRaises(OSError):
+                create_profile.create_profile("acc_fail", "")
+        # ни готового профиля, ни .tmp-остатков — повтор с тем же именем возможен
+        self.assertEqual(list(self.profiles.iterdir()), [])
+        profile = create_profile.create_profile("acc_fail", "")
+        self.assertTrue((profile / "config.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

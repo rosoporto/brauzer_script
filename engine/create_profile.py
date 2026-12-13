@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import shutil
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -117,31 +119,43 @@ def create_profile(
     # конфигурацию, которую затем отклонит launcher (ревью 2.8).
     config = app_config.validate_config(config)
 
-    # 1. Папки
-    (profile_dir / utils.BROWSER_DATA_DIRNAME).mkdir(parents=True)
+    # Транзакционная сборка (ревью 2.9): всё пишется во временный каталог
+    # внутри profiles\, в финал уходит одним rename. При любой ошибке
+    # временный каталог удаляется — незавершённого профиля не остаётся,
+    # и создание можно повторить с тем же именем без ручной уборки.
     utils.PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_dir = utils.PROFILES_DIR / f".tmp-{profile_name}-{os.getpid()}"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    try:
+        (tmp_dir / utils.BROWSER_DATA_DIRNAME).mkdir(parents=True)
 
-    # 2. proxy.json — хранится исходная строка и разобранный вид
-    proxy_payload: Dict[str, Any] = {"raw": (proxy_raw or "").strip()}
-    if proxy:
-        proxy_payload["server"] = proxy["server"]
-        proxy_payload["username"] = proxy.get("username", "")
-        proxy_payload["password"] = proxy.get("password", "")
-    else:
-        proxy_payload["server"] = ""
-    utils.atomic_write_json(profile_dir / utils.PROXY_FILENAME, proxy_payload)
+        # proxy.json — хранится исходная строка и разобранный вид
+        proxy_payload: Dict[str, Any] = {"raw": (proxy_raw or "").strip()}
+        if proxy:
+            proxy_payload["server"] = proxy["server"]
+            proxy_payload["username"] = proxy.get("username", "")
+            proxy_payload["password"] = proxy.get("password", "")
+        else:
+            proxy_payload["server"] = ""
+        utils.atomic_write_json(tmp_dir / utils.PROXY_FILENAME, proxy_payload)
 
-    # 3. config.json — зафиксированные параметры запуска
-    utils.atomic_write_json(profile_dir / utils.CONFIG_FILENAME, config)
+        # config.json — зафиксированные параметры запуска
+        utils.atomic_write_json(tmp_dir / utils.CONFIG_FILENAME, config)
 
-    # 4. start.bat — запуск в один клик
-    start_bat = profile_dir / utils.START_BAT_NAME
-    start_bat.write_text(START_BAT_TEMPLATE, encoding="utf-8", newline="\r\n")
+        # start.bat — запуск в один клик
+        start_bat = tmp_dir / utils.START_BAT_NAME
+        start_bat.write_text(START_BAT_TEMPLATE, encoding="utf-8", newline="\r\n")
 
-    # 5. todo.md — чек-лист запуска аккаунта
-    (profile_dir / "todo.md").write_text(
-        make_todo_text(profile_name, proxy_raw), encoding="utf-8", newline="\n"
-    )
+        # todo.md — чек-лист запуска аккаунта
+        (tmp_dir / "todo.md").write_text(
+            make_todo_text(profile_name, proxy_raw), encoding="utf-8", newline="\n"
+        )
+
+        os.replace(tmp_dir, profile_dir)
+    except BaseException:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
     messages.append(f"Чек-лист: {profile_dir / 'todo.md'}")
 
     messages.append(f"Профиль создан: {profile_dir}")
