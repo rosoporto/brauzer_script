@@ -170,6 +170,8 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
                 f"Сеть OK ({kind}): выходной IP {check['exit_ip']}, "
                 f"задержка ipify {check['latency_ms']} мс, Pinterest HTTP {check['pinterest_status']}"
             )
+            if check.get("warning"):
+                print(f"[ВНИМАНИЕ] {check['warning']}")
         elif proxy:
             exit_code = 5
             exit_reason = f"проверка прокси провалена: {check['error']}"

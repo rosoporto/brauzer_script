@@ -1,7 +1,8 @@
 """Сводная таблица прогресса по всем профилям из profiles/.
 
-Для каждого профиля: задан ли прокси (маскированно), есть ли сессия
-(cookies.sqlite), сколько пунктов чек-листа todo.md выполнено.
+Для каждого профиля: задан ли прокси (маскированно), есть ли файл cookies.sqlite
+(это факт наличия файла, а не доказательство действующего входа), сколько
+пунктов чек-листа todo.md выполнено.
 
 Запуск: status.bat или `python engine\\status.py`
 """
@@ -74,17 +75,17 @@ def main(argv: Optional[list] = None) -> int:
         print("Создайте первый: create_profile.bat")
         return 1
 
-    print(f"{'Профиль':<18} {'Прокси':<40} {'Вход':<11} {'Чек-лист todo.md'}")
-    print("-" * 92)
+    print(f"{'Профиль':<18} {'Прокси':<40} {'Cookies':<14} {'Чек-лист todo.md'}")
+    print("-" * 95)
     for profile_dir in profiles:
         status = profile_status(profile_dir)
-        login = "сессия есть" if status["cookies"] else "нет cookies"
+        cookies_label = "cookies: есть" if status["cookies"] else "cookies: нет"
         if status["todo_exists"]:
             progress = f"{status['todo_done']}/{status['todo_total']}"
         else:
             progress = "нет todo.md"
         print(
-            f"{status['name']:<18} {str(status['proxy'])[:39]:<40} {login:<11} {progress}"
+            f"{status['name']:<18} {str(status['proxy'])[:39]:<40} {cookies_label:<14} {progress}"
         )
         if status["proxy_error"]:
             print(f"{'':<18} ошибка прокси: {status['proxy_error']}")

@@ -59,9 +59,13 @@ def check_proxy(
 ) -> Dict[str, Any]:
     """Проверяет прокси (или прямое соединение, если proxy is None).
 
-    Возвращает: {"ok", "exit_ip", "latency_ms", "pinterest_status", "error", "proxy"}.
-    ok=True только если получены и выходной IP, и ответ от Pinterest
-    (любой HTTP-ответ, кроме 407, считается «Pinterest отвечает»).
+    Возвращает: {"ok", "exit_ip", "latency_ms", "pinterest_status", "pinterest_ok",
+    "warning", "error", "proxy"}.
+    ok=True означает: сетевая цепочка работает — выходной IP получен и Pinterest
+    ответил любым HTTP-статусом, кроме 407. pinterest_ok=True только при статусе
+    < 400; при >= 400 дополнительно выставляется warning (страница отвечает
+    ошибкой/блоком/рейтлимитом), но ok остаётся True: сеть не виновата.
+    latency_ms — время запроса к сервису определения IP (ipify), не к Pinterest.
     """
     import requests
 
@@ -70,6 +74,8 @@ def check_proxy(
         "exit_ip": None,
         "latency_ms": None,
         "pinterest_status": None,
+        "pinterest_ok": False,
+        "warning": None,
         "error": None,
         "proxy": utils.mask_proxy(proxy),
         "direct": proxy is None,
@@ -105,6 +111,14 @@ def check_proxy(
         if head.status_code == 407:
             result["error"] = _describe_error(Exception("407 Proxy Authentication Required"))
             return result
+        result["pinterest_ok"] = head.status_code < 400
+        if not result["pinterest_ok"]:
+            result["warning"] = (
+                f"Pinterest ответил HTTP {head.status_code} "
+                f"(страница недоступна/блок/рейтлимит), но сетевая цепочка работает"
+            )
+            if logger:
+                logger.warning("Проверка прокси: %s", result["warning"])
     except Exception as exc:
         result["error"] = _describe_error(exc)
         if logger:
@@ -140,13 +154,20 @@ def check_profile(profile_dir: Path, timeout: float = DEFAULT_TIMEOUT) -> Dict[s
     return result
 
 
+def _status_label(result: Dict[str, Any]) -> str:
+    if not result.get("ok"):
+        return "FAIL"
+    return "OK" if result.get("pinterest_ok") else "PARTIAL"
+
+
 def format_result(result: Dict[str, Any]) -> str:
-    status = "OK" if result.get("ok") else "FAIL"
+    status = _status_label(result)
     latency = f"{result['latency_ms']} мс" if result.get("latency_ms") is not None else "—"
     return (
         f"{result.get('profile', '-')}: {status} | прокси {result.get('proxy', '—')} | "
-        f"IP {result.get('exit_ip') or '—'} | задержка {latency} | "
+        f"IP {result.get('exit_ip') or '—'} | задержка ipify {latency} | "
         f"Pinterest HTTP {result.get('pinterest_status') or '—'}"
+        + (f" | ВНИМАНИЕ: {result['warning']}" if result.get("warning") else "")
         + (f" | ОШИБКА: {result['error']}" if result.get("error") else "")
     )
 
@@ -179,12 +200,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not result["ok"]:
                 failures += 1
             print(
-                f"{result['profile']:<16} {'OK' if result['ok'] else 'FAIL':<7} "
+                f"{result['profile']:<16} {_status_label(result):<7} "
                 f"{str(result.get('proxy', '—'))[:37]:<38} "
                 f"{str(result.get('exit_ip') or '—'):<16} "
                 f"{(str(result['latency_ms']) + ' мс') if result.get('latency_ms') is not None else '—':<10} "
                 f"{result.get('pinterest_status') or '—'}"
             )
+            if result.get("warning"):
+                print(f"                   внимание: {result['warning']}")
             if result.get("error"):
                 print(f"                   ошибка: {result['error']}")
         print()
