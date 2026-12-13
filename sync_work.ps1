@@ -148,8 +148,8 @@ if ($Direction -eq 'ToWork') {
 # --- Выбор режима ---
 $UseMirror = $false
 $MergePairs = @()
-$ExcludeDirs = @('.git', '.zwork', '__pycache__')
-$CodeExcludeDirs = @('.git', '.zwork', '__pycache__', 'profiles', 'python', 'camoufox_bin', 'wheelhouse', 'backups', 'logs')
+$ExcludeDirs = @('.git', '.zwork', '__pycache__', 'rewies')
+$CodeExcludeDirs = @('.git', '.zwork', '__pycache__', 'rewies', 'profiles', 'python', 'camoufox_bin', 'wheelhouse', 'backups', 'logs')
 
 if ($Full) {
     $ModeLabel = 'полное зеркало /MIR (ОПАСНО: лишнее в приёмнике удаляется)'
