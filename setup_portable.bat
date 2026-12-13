@@ -62,6 +62,10 @@ rem (tools\uv.exe в проекте или uv в PATH) — ставим чере
 rem python\Lib\site-packages офлайн из wheelhouse; нет uv / не вышло — pip.
 rem uv может отсутствовать (чистый git-клон): докачать закреплённую версию с проверкой sha256 (engine\ensure_uv.ps1); офлайн - тихий пропуск в pip-fallback ниже.
 if not exist "tools\uv.exe" powershell -NoProfile -ExecutionPolicy Bypass -File "engine\ensure_uv.ps1"
+set "UV_FORCE="
+if "%UPGRADE%"=="1" set "UV_FORCE=--reinstall"
+set "PIP_FORCE="
+if "%UPGRADE%"=="1" set "PIP_FORCE=--force-reinstall"
 set "UV_EXE="
 if exist "tools\uv.exe" set "UV_EXE=tools\uv.exe"
 if not defined UV_EXE (
@@ -70,9 +74,9 @@ if not defined UV_EXE (
 if defined UV_EXE (
     echo        ставлю зависимости через uv ^(%UV_EXE%^)
     if exist "wheelhouse\*.whl" (
-        "%UV_EXE%" pip install --python python\python.exe --no-python-downloads --no-index --find-links wheelhouse -r requirements.txt
+        "%UV_EXE%" pip install --python python\python.exe --no-python-downloads --no-index --find-links wheelhouse %UV_FORCE% -r requirements.txt
     ) else (
-        "%UV_EXE%" pip install --python python\python.exe --no-python-downloads -r requirements.txt
+        "%UV_EXE%" pip install --python python\python.exe --no-python-downloads %UV_FORCE% -r requirements.txt
     )
     if not errorlevel 1 goto :packages_ok
     echo        [!] uv не справился — пробую pip
@@ -80,13 +84,19 @@ if defined UV_EXE (
 set "PIP_ARGS=--no-warn-script-location --disable-pip-version-check"
 if exist "wheelhouse\*.whl" set "PIP_ARGS=%PIP_ARGS% --no-index --find-links wheelhouse"
 echo        ставлю зависимости из requirements.txt через pip
-python\python.exe -m pip install %PIP_ARGS% -r requirements.txt
+python\python.exe -m pip install %PIP_ARGS% %PIP_FORCE% -r requirements.txt
 if errorlevel 1 (
     echo        [!] Не удалось установить пакеты.
     echo            Нужен интернет или папка wheelhouse\ с .whl-файлами.
     goto :fail
 )
 :packages_ok
+echo        проверяю установленное окружение (версии == requirements.txt)...
+python\python.exe engine\check_env.py
+if errorlevel 1 (
+    echo        [!] Установленное окружение не соответствует requirements.txt.
+    goto :fail
+)
 
 rem ------------------------------------------------------------ 3. Браузер
 echo [3/4] Браузер Camoufox (camoufox_bin)
@@ -119,6 +129,7 @@ if not exist "profiles" mkdir "profiles"
 echo.
 echo Проверка путей portable-режима:
 python\python.exe "engine\portable.py" path
+if errorlevel 1 goto :fail
 echo.
 echo ============================================================
 echo  Готово. Папка profiles\ не изменялась.
