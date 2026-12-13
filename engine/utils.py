@@ -316,6 +316,8 @@ def validate_profile_name(name: str) -> str:
     """Проверяет имя папки профиля по правилам Windows. Возвращает имя без пробелов."""
     if not isinstance(name, str):
         raise ProfileNameError("Имя профиля должно быть строкой.")
+    if name != name.strip():
+        raise ProfileNameError("Имя профиля не может начинаться или заканчиваться пробелом.")
     cleaned = name.strip()
     if not cleaned:
         raise ProfileNameError("Имя профиля не может быть пустым.")
