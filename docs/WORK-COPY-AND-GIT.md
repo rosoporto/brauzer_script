@@ -42,6 +42,10 @@ robocopy). Обмениваются файлами две стороны, но *
 Бонусная защита: `sync_to_work.bat` перед отправкой проверяет, нет ли на G:
 файлов кода новее парных на E: (признак хотфикса). Если есть — останавливается
 и печатает список; обход только осознанный, `-Force`.
+Ограничение guard'а: он видит только расширения `.py/.ps1/.bat/.md/.txt`
+(плюс `.gitignore`/`.gitattributes`) и только файлы с парой на E:
+`pyproject.toml`/`uv.lock` им не защищены (их сверяет `check_uv.bat`),
+`-Full` guard обходит без `-Force`, `-DryRun` только предупреждает.
 
 ### Смена буквы диска рабочей копии
 
@@ -69,10 +73,13 @@ powershell -ExecutionPolicy Bypass -File .\sync_work.ps1 -Direction ToWork -Full
 ## Git
 
 * Репозиторий в **материнской** копии (E:). Коммиты — только там и только код/документация
-  (`engine/`, `*.bat`, `sync_work.ps1`, `requirements.txt`, `README.md`, `docs/`).
+  (`engine/`, `*.bat`, `sync_work.ps1`, `requirements.txt`, `pyproject.toml`, `uv.lock`,
+  `.python-version`, `check_uv.bat`, `README.md`, `LLM-INSTRUCTIONS.md`, `docs/`).
 * `.gitignore` исключает остальное осознанно: `profiles/` (пароли прокси + живые сессии),
   `backups/` (те же секреты в незашифрованных ZIP), `python/`, `camoufox_bin/`,
-  `wheelhouse/` (рантайм восстанавливается `setup_portable.bat`), `logs/`, `.zwork/`.
+  `wheelhouse/`, `tools/uv.exe`, `tools/uvx.exe` (рантайм; uv докачивается закреплённой
+  версией с sha256 через `engine/ensure_uv.ps1`, браузер — только скачиванием,
+  wheelhouse его не заменяет), `logs/`, `.zwork/`.
 * В рабочей копии `.git` не синхронизируется: снимок на момент первичной копии.
   Код расходится файлами через `sync_to_work.bat`, история — нет.
 * `.gitattributes`: `*.bat`/`*.ps1` — CRLF, остальной код — LF.

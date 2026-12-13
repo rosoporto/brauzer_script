@@ -60,6 +60,8 @@ rem Пакетами управляет uv (pyproject.toml + uv.lock — ист�
 rem requirements.txt — экспорт для portable-установщика). Если uv есть
 rem (tools\uv.exe в проекте или uv в PATH) — ставим через него в
 rem python\Lib\site-packages офлайн из wheelhouse; нет uv / не вышло — pip.
+rem uv может отсутствовать (чистый git-клон): докачать закреплённую версию с проверкой sha256 (engine\ensure_uv.ps1); офлайн - тихий пропуск в pip-fallback ниже.
+if not exist "tools\uv.exe" powershell -NoProfile -ExecutionPolicy Bypass -File "engine\ensure_uv.ps1"
 set "UV_EXE="
 if exist "tools\uv.exe" set "UV_EXE=tools\uv.exe"
 if not defined UV_EXE (

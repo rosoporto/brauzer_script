@@ -54,7 +54,7 @@
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\sync_work.ps1 -Direction ToWork
-    powershell -ExecutionPolicy Bypass -File .\sync_work.ps1 -Direction CodeMergeFromWork
+    powershell -ExecutionPolicy Bypass -File .\sync_work.ps1 -Direction FromWork -CodeMerge
     powershell -ExecutionPolicy Bypass -File .\sync_work.ps1 -Direction FromWork -WorkPath H:\brauzer_script
 
 .NOTES

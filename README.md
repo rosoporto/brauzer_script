@@ -17,7 +17,9 @@ Portable/
 │   ├── status.py           сводная таблица профилей и прогресса todo.md
 │   ├── utils.py            прокси, имена, атомарный JSON, блокировки, логи
 │   ├── portable.py         локальные пути Camoufox/GeoIP + патч maxminddb
-│   └── setup_python.ps1    разворачивание portable Python (вызывает setup_portable.bat)
+│   ├── setup_python.ps1    разворачивание portable Python (вызывается из setup_portable.bat)
+│   ├── ensure_uv.ps1       докачка закреплённого uv в tools\ (sha256 в скрипте)
+│   └── check_uv_lock.ps1   сверка uv.lock/export с requirements.txt (check_uv.bat)
 ├── profiles/               все профили (сессии аккаунтов!)
 │   └── acc_01/
 │       ├── browser_data/   user_data_dir Firefox: куки, кэш, сессия
@@ -27,8 +29,17 @@ Portable/
 ├── wheelhouse/             .whl-файлы зависимостей (переустановка без интернета)
 ├── backups/                ZIP-архивы критичных данных профилей (создаются backup.bat)
 ├── logs/                   launcher.log с ротацией, без паролей
-├── docs/                   ТЗ и отчёт о тестировании
-├── requirements.txt        зафиксированные версии пакетов
+├── docs/                   ТЗ и отчёт (исторические), синхронизация и Git
+├── tools/                  uv.exe — бинарь uv (вне Git, как остальной рантайм)
+├── LLM-INSTRUCTIONS.md     инструкции для LLM-агента по проекту
+├── requirements.txt        зафиксированные версии пакетов (экспорт из uv.lock)
+├── pyproject.toml          проект uv: зависимости и requires-python
+├── uv.lock                 lock-файл uv (47 пакетов, источник версий)
+├── sync_work.ps1           ядро синхронизации материнская↔рабочая (вызывают батники ниже)
+├── sync_to_work.bat        код: материнская → рабочая (профили не трогает)
+├── sync_from_work.bat      профили: рабочая → материнская (слияние)
+├── sync_code_from_work.bat хотфикс кода: рабочая → материнская
+├── check_uv.bat            сверка uv.lock/export с requirements.txt
 ├── check_all_proxies.bat   проверка прокси всех профилей (таблица, без паролей)
 ├── backup.bat              резервная копия профилей в backups/
 ├── status.bat              статус профилей и прогресс чек-листов
@@ -131,7 +142,7 @@ python\python.exe engine\launcher.py profiles\acc_01 --url https://example.com
 * **флешка**: файловая система должна быть NTFS/exFAT (на FAT32 не влезет большой файл браузера);
 * **OneDrive/облако**: не синхронизируйте папку во время работы браузера;
 * переносите папку **вместе с `profiles/`**, если нужны входы в аккаунты — именно там сессии;
-* время первого запуска нового профиля — до минуты: Camoufox генерирует отпечаток и создаёт профиль.
+* время первого запуска нового профиля — до 1–2 минут: Camoufox генерирует отпечаток и создаёт профиль.
 
 ## 5. Безопасность
 
@@ -139,12 +150,13 @@ python\python.exe engine\launcher.py profiles\acc_01 --url https://example.com
   Никому не передавайте папку профиля; при переносе на флешке или в облако упаковывайте
   её в шифрованный архив: `7z a -p -mhe=on profiles_backup.7z profiles\`.
 * Пароли прокси маскируются (`http://user:***@ip:port`) в консоли и в `logs/launcher.log`.
-* `browser_data/*.lock` — служебные файлы блокировок: остаются после аварийного завершения
+* файлы блокировок: `profile.session.lock` в корне профиля (наша OS-блокировка) и
+  `parent.lock` внутри `browser_data/` (Firefox) — остаются после аварийного завершения
   и не мешают следующему запуску.
 
 ## 6. Логи и диагностика
 
-`logs\launcher.log` — ротация по 1 МБ, до 5 файлов. Пишется: версия Python, версии из
+`logs\launcher.log` — ротация по 1 МБ, до 5 бэкапов (всего до 6 файлов). Пишется: версия Python, версии из
 `portable.py path`, имя профиля, замаскированный прокси, этапы запуска, стектрейсы ошибок.
 
 ```bat
@@ -156,19 +168,20 @@ python\python.exe engine\portable.py path     :: фактические пути
 | «Профиль уже запущен в другом окне» | закройте окно этого профиля; при зависании — Диспетчер задач → завершить `camoufox.exe`. Блокировка снимается сама |
 | «синтаксическая ошибка JSON в proxy.json» | файл не изменён; исправьте JSON вручную (или удалите `proxy.json` — профиль запустится без прокси) |
 | «SOCKS5 с логином и паролем не поддерживается» | используйте HTTP-прокси провайдера или `socks5://ip:port` без авторизации |
-| «Браузер Camoufox не найден в camoufox_bin» | запустите `setup_portable.bat` (нужен интернет или папка `wheelhouse/` и внешний архив браузера) |
+| «Браузер Camoufox не найден в camoufox_bin» | запустите `setup_portable.bat` (нужен интернет: setup скачает браузер в `camoufox_bin/`; `wheelhouse/` содержит только пакеты и этот шаг не заменяет) |
 | «Не удалось определить геолокацию по IP» | нет сети/прокси недоступен — профиль всё равно запустится, но без подстройки локали под IP |
 | браузер не стартует после антивируса | добавьте папку проекта в исключения ( Defender иногда блокирует `camoufox.exe` в новых папках) |
 
 ## 7. Обновление версий
 
 Версии зафиксированы: Python 3.12.10, `camoufox==0.5.9`, `playwright==1.62.0`,
-`maxminddb==3.3.0`, браузер `158.0.1-beta.41-2644bd14` (см. `requirements.txt`).
+`maxminddb==3.3.0`, браузер `158.0.1-beta.41-2644bd14` (версия браузера — `camoufox_bin\config.json`, поле `active_version`).
 
 Зависимости управляются через **uv**: `pyproject.toml` + `uv.lock` — источник версий,
 `requirements.txt` — экспорт для portable-установщика. `setup_portable.bat` ставит пакеты
-через `tools\uv.exe` в `python\Lib\site-packages` (офлайн из `wheelhouse/`),
-если uv отсутствует — fallback на pip. Рантайм остаётся embeddable `python/` внутри
+через `tools\uv.exe` (офлайн из `wheelhouse/`); нет `tools\uv.exe` — setup докачает
+закреплённый uv 0.13.15 с проверкой sha256 (`engine\ensure_uv.ps1`), не вышло (офлайн) —
+fallback на pip. После правок `pyproject.toml`/`requirements.txt` — сверка `check_uv.bat`. Рантайм остаётся embeddable `python/` внутри
 проекта, а не `.venv`: venv привязан к абсолютным путям и ломает портативность папки.
 
 `engine/portable.py` подменяет внутренние константы camoufox (`INSTALL_DIR`, пути GeoIP)
@@ -186,7 +199,7 @@ python\python.exe engine\portable.py fetch-geoip  :: обновить базу G
 Сценарии из ТЗ (чистая среда без системного Python, путь с кириллицей и пробелами,
 переименование папки и профиля, работа без интернета, занятый профиль, битый `proxy.json`,
 запрещённые имена, socks5 с паролем, идемпотентность `setup_portable.bat`) и их результаты —
-в [docs/TEST-REPORT.md](docs/TEST-REPORT.md). Исходное ТЗ — [docs/TZ.md](docs/TZ.md).
+в [docs/TEST-REPORT.md](docs/TEST-REPORT.md). Исходное ТЗ — [docs/TZ.md](docs/TZ.md). Оба документа исторические (от 12.12.2026) и не описывают текущее состояние структуры проекта.
 
 ## 9. Ограничения
 

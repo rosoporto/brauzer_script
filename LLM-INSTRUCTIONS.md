@@ -59,8 +59,8 @@ Pinterest никуда не пишутся.
 
 ## 1. Первый шаг агента: вникнуть до правок
 
-1. Прочитай: этот файл → [README.md](README.md) → [docs/TZ.md](docs/TZ.md) (исходное ТЗ,
-   критерии приёмки) → [docs/TEST-REPORT.md](docs/TEST-REPORT.md) (что реально проверено
+1. Прочитай: этот файл → [README.md](README.md) → [docs/TZ.md](docs/TZ.md) (историческое исходное ТЗ от 12.12.2026:
+   критерии приёмки исходной постановки, не текущее состояние структуры) → [docs/TEST-REPORT.md](docs/TEST-REPORT.md) (что реально проверено
    и где были баги) → [docs/WORK-COPY-AND-GIT.md](docs/WORK-COPY-AND-GIT.md) (копии и sync).
 2. Прочитай docstring'и и публичные функции в `engine/*.py` (карта — раздел 4).
 3. Сними baseline, ничего не меняя, только из корня проекта:
@@ -96,6 +96,9 @@ git status --short                            # дерево должно быт
 Защитные свойства (опираться на них, не обходить без причины):
 - `sync_to_work` перед отправкой ищет на рабочей файлы кода новее парных на E:
   (признак хотфикса) и **останавливается со списком**, а не затирает их. Обход — `-Force`.
+  Ограничение guard'а: видит только расширения `.py/.ps1/.bat/.md/.txt` (+ `.gitignore`/`.gitattributes`)
+  и только файлы с парой на материнской; `pyproject.toml`/`uv.lock` им не защищены (их
+  сверяет `check_uv.bat`), режимы `-Full` guard обходит без `-Force`, `-DryRun` — только предупреждает.
 - Смена буквы диска рабочей копии не ломает sync: копия ищется сканированием дисков
   (`brauzer_script` с `engine\launcher.py`) и по месту запуска скрипта; вручную —
   `sync_to_work.bat H:\brauzer_script` (пробрасывается в `-WorkPath`). Подробно:
@@ -135,6 +138,8 @@ PowerShell 5.1 без BOM читает UTF-8 как ANSI и ломается н�
 | `engine/backup.py` | `backups/backup_<дата>.zip`: только критичное (`proxy.json`, `config.json`, `todo.md`, `cookies.sqlite*` через sqlite backup API, `logins.json`, `key4.db`, `prefs.js`, `storage/default/`); кэш и краши не попадают. **Архив не шифруется** |
 | `engine/status.py` | Статус: прокси (маскированно), есть ли сессия (`cookies.sqlite`), прогресс `todo.md` (N/6). `status.bat` |
 | `engine/setup_python.ps1` | Разворачивание portable Python (вызывается из `setup_portable.bat`) |
+| `engine/ensure_uv.ps1` | Докачка закреплённого uv (версия + sha256 zip в скрипте) в `tools\uv.exe`, если отсутствует; вызов из `setup_portable.bat` перед установкой пакетов |
+| `engine/check_uv_lock.ps1` | Сверка `uv lock --check` + `uv export` ↔ `requirements.txt` (без учёта не-Windows маркеров); вход — `check_uv.bat` |
 | `*.bat` в корне | Точки входа двойным кликом; все — CRLF. `setup_portable.bat` идемпотентен и **никогда не трогает `profiles\`** |
 
 ## 5. Инварианты, которые нельзя ломать
@@ -151,7 +156,8 @@ PowerShell 5.1 без BOM читает UTF-8 как ANSI и ломается н�
    `requirements.txt` — экспорт (`uv export`), вход portable-установщика: пакеты ставит
    uv (`uv pip install --python python\python.exe` — в её `Lib\site-packages` и `Scripts\`,
    без `--target`: с ним скрипты уходят не в `Scripts\` и теряется паритет с pip) офлайн из `wheelhouse/`,
-   при отсутствии uv — fallback pip. Рантайм НЕ `.venv` (абсолютные пути, ломает портативность).
+   при отсутствии `tools\uv.exe` setup докачивает закреплённый uv 0.13.15 по sha256
+   (`engine\ensure_uv.ps1`), при офлайне — fallback pip; после правок зависимостей — `check_uv.bat`. Рантайм НЕ `.venv` (абсолютные пути, ломает портативность).
    Обновление camoufox/playwright **обязано** сопровождаться проверкой monkeypatch'ей
    в `portable.py`, `setup_portable.bat --upgrade` и живым тестовым профилем.
 3. **Прокси**: поддерживаются `ip:port`, `ip:port:login:pass` (пароль может содержать `:`
@@ -210,7 +216,8 @@ python\python.exe engine\launcher.py profiles\<имя> --close-after 30   # smok
   как к секретной (внутри живые сессии и пароли, шифрования нет).
 - **Восстановить окружение**: `setup_portable.bat` (идемпотентно, докачивает только
   недостающее, `profiles\` не трогает; пакеты ставит uv из `tools\uv.exe` офлайн из
-  `wheelhouse/`, при отсутствии uv — pip); `--upgrade` — только с проверкой патчей.
+  `wheelhouse/`; нет `tools\uv.exe` — setup докачает закреплённый uv по sha256, офлайн — pip);
+  сверка зависимостей после правок — `check_uv.bat`; `--upgrade` — только с проверкой патчей.
 
 ## 8. Чего НЕЛЬЗЯ
 
@@ -219,7 +226,8 @@ python\python.exe engine\launcher.py profiles\<имя> --close-after 30   # smok
 - Синхронизировать `profiles\` при открытом браузере в любой из копий.
 - Править код в первую очередь на рабочей копии (только хотфикс-сценарий раздела 7) и делать
   коммиты в рабочей копии.
-- Преобразовывать `.bat` в LF, `.ps1` — в UTF-8 без BOM, тащить версии пакетов «посвежее»
+- Преобразовывать `.bat` в LF, `.ps1` с не-ASCII текстом — в UTF-8 без BOM (ASCII-only
+  скрипты вроде `ensure_uv.ps1` допустимы без BOM), тащить версии пакетов «посвежее»
   без проверки патчей `portable.py`.
 - Использовать `uv sync` / `uv run` / `uv pip sync`: первые создают `.venv`
   (ломает портативность папки), `pip sync` дополнительно вычистит всё вне списка,

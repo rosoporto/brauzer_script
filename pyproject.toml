@@ -53,6 +53,6 @@ dependencies = [
 # Рантайм проекта - НЕ .venv (ТЗ запрещает: venv привязан к абсолютным путям и
 # ломает портативность). uv здесь - менеджер зависимостей и lock-файла:
 # pyproject.toml + uv.lock фиксируют версии, а ставит их в portable python/
-# setup_portable.bat (uv pip --target, офлайн из wheelhouse, fallback - pip).
+# setup_portable.bat (uv pip install --python python\python.exe, без --target; офлайн из wheelhouse или онлайн; fallback - pip).
 [tool.uv]
 package = false
