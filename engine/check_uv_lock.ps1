@@ -70,8 +70,10 @@ try {
     } else {
         Write-Host "  lock OK"
     }
+} catch {
+    $Problems += 'uv lock --check failed to run'
 } finally {
-    Pop-Location
+    # Pop-Location below, after uv export: both checks share one project context
 }
 
 # --- 2. export vs requirements.txt ---
@@ -83,6 +85,7 @@ if ($LASTEXITCODE -ne 0 -or -not $exportLines) {
 } else {
     $exportMap = Parse-RequirementLines -Lines $exportLines -FilterNonWindows $true
 }
+Pop-Location
 $reqMap = Parse-RequirementLines -Lines (Get-Content $RequirementsPath) -FilterNonWindows $false
 
 foreach ($name in ($reqMap.Keys | Sort-Object)) {

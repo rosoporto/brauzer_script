@@ -17,7 +17,6 @@ import os
 import re
 import sys
 import tempfile
-import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -115,12 +114,6 @@ def log_exception(logger: logging.Logger, message: str, exc: BaseException) -> N
 # --------------------------------------------------------------------------- #
 # Маскировка секретов
 # --------------------------------------------------------------------------- #
-def mask_secret(value: Optional[str]) -> str:
-    if not value:
-        return "***"
-    return "***"
-
-
 def mask_proxy(proxy: Optional[Dict[str, Any]]) -> str:
     """Строка прокси для консоли и лога: http://user:***@host:port."""
     if not proxy:
@@ -374,7 +367,7 @@ class ProfileLock:
         except OSError as exc:
             raise ProfileBusy(f"Не удалось открыть файл блокировки {self.path}: {exc}") from exc
         try:
-            fh.seek(0)
+            fh.seek(0, os.SEEK_END)
             if fh.tell() == 0:
                 fh.write(b"\0")
                 fh.flush()
@@ -450,10 +443,3 @@ def check_browser_lock(profile_dir: Path, logger: Optional[logging.Logger] = Non
             logger.info("parent.lock свободен (остался от прошлого запуска) — продолжаем.")
 
 
-# --------------------------------------------------------------------------- #
-# Прочее
-# --------------------------------------------------------------------------- #
-def human_delay(min_sec: float = 1.0, max_sec: float = 2.0) -> None:
-    import random
-
-    time.sleep(random.uniform(min_sec, max_sec))
