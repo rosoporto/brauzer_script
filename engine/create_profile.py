@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from engine import config as app_config  # noqa: E402
 from engine import utils  # noqa: E402
 
 START_BAT_TEMPLATE = """@echo off
@@ -68,18 +69,9 @@ def make_todo_text(name: str, proxy_raw: str) -> str:
 
 
 def _default_config() -> Dict[str, Any]:
-    return {
-        "version": 1,
-        "os": "windows",
-        "window": [1366, 768],
-        "locale": "en-US",
-        "timezone": None,
-        "humanize": True,
-        "geoip": True,
-        "headless": False,
-        "start_url": "https://pinterest.com",
-        "created_at": datetime.now().isoformat(timespec="seconds"),
-    }
+    config = app_config.default_config()
+    config["created_at"] = datetime.now().isoformat(timespec="seconds")
+    return config
 
 
 def _ask(prompt: str, default: str = "") -> str:
@@ -121,6 +113,9 @@ def create_profile(
     config = _default_config()
     if config_overrides:
         config.update({k: v for k, v in config_overrides.items() if v is not None})
+    # Валидация ДО создания любых файлов: мастер не должен записывать
+    # конфигурацию, которую затем отклонит launcher (ревью 2.8).
+    config = app_config.validate_config(config)
 
     # 1. Папки
     (profile_dir / utils.BROWSER_DATA_DIRNAME).mkdir(parents=True)
@@ -202,11 +197,19 @@ def _interactive() -> int:
     window = _ask("Размер окна, например 1366x768", "1366x768")
     try:
         width, height = (int(part) for part in window.lower().split("x", 1))
+        if not (
+            app_config.WINDOW_MIN <= width <= app_config.WINDOW_MAX
+            and app_config.WINDOW_MIN <= height <= app_config.WINDOW_MAX
+        ):
+            raise ValueError("window out of range")
     except ValueError:
-        print("  [!] Не разобрал размер окна — использую 1366x768.")
+        print("  [!] Не разобрал размер окна или он вне диапазона 320–7680 — использую 1366x768.")
         width, height = 1366, 768
     locale = _ask("Локаль, например en-US", "en-US")
     start_url = _ask("Стартовая страница", "https://pinterest.com")
+    if not start_url.startswith(("http://", "https://")):
+        print("  [!] Стартовая страница должна начинаться с http:// или https:// — использую https://pinterest.com.")
+        start_url = "https://pinterest.com"
 
     overrides = {
         "os": os_name,
@@ -251,9 +254,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.window:
         try:
             width, height = (int(part) for part in args.window.lower().split("x", 1))
+            if not (
+                app_config.WINDOW_MIN <= width <= app_config.WINDOW_MAX
+                and app_config.WINDOW_MIN <= height <= app_config.WINDOW_MAX
+            ):
+                raise ValueError("window out of range")
             overrides["window"] = [width, height]
         except ValueError:
-            print("[ОШИБКА] --window ожидает формат ШИРИНАxВЫСОТА, например 1366x768.")
+            print("[ОШИБКА] --window ожидает ШИРИНАxВЫСОТА в диапазоне 320–7680, например 1366x768.")
             return 2
     if args.headless:
         overrides["headless"] = True

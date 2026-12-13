@@ -26,19 +26,12 @@ if __package__ in (None, ""):
     # чтобы работал `from engine import ...`.
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from engine import config as app_config  # noqa: E402
 from engine import portable, proxy_checker, utils  # noqa: E402
 
-DEFAULT_CONFIG: Dict[str, Any] = {
-    "version": 1,
-    "os": None,          # None — браузер сообщает Windows хоста
-    "window": None,      # [ширина, высота]; None — размер окна по умолчанию
-    "locale": None,      # например "en-US"; None — из GeoIP/системы
-    "timezone": None,    # закрепляется в config.json при первом запуске
-    "humanize": True,
-    "geoip": True,
-    "headless": False,
-    "start_url": "https://pinterest.com",
-}
+# Дефолты и валидация конфигурации — единый engine/config.py (validate_config).
+# Отдельного DEFAULT_CONFIG здесь больше нет: раньше дефолты launcher и мастера
+# расходились (None vs windows/1366x768/en-US), а поля timezone не существовало в реализации.
 
 _BUSY_MARKERS = (
     "user data directory is already in use",
@@ -52,36 +45,13 @@ def _load_config(profile_dir: Path, logger) -> Dict[str, Any]:
     path = profile_dir / utils.CONFIG_FILENAME
     if not path.exists():
         logger.warning("%s не найден — использую значения по умолчанию", path.name)
-        return dict(DEFAULT_CONFIG)
-    data = utils.read_json_file(path, what="Конфигурация профиля")
-    config = dict(DEFAULT_CONFIG)
-    config.update(data)
-
-    window = config.get("window")
-    if window is not None:
-        if (
-            not isinstance(window, (list, tuple))
-            or len(window) != 2
-            or not all(isinstance(v, int) and 320 <= v <= 7680 for v in window)
-        ):
-            raise utils.ConfigError(
-                "Конфигурация профиля: поле «window» должно быть [ширина, высота] "
-                "целыми числами в диапазоне 320–7680."
-            )
-        config["window"] = (int(window[0]), int(window[1]))
-
-    if config.get("os") not in (None, "windows", "macos", "linux"):
-        raise utils.ConfigError(
-            "Конфигурация профиля: поле «os» должно быть windows, macos, linux или отсутствовать."
-        )
-    for key in ("humanize", "geoip", "headless"):
-        if not isinstance(config.get(key), bool):
-            raise utils.ConfigError(f"Конфигурация профиля: поле «{key}» должно быть true/false.")
-    start_url = config.get("start_url")
-    if not isinstance(start_url, str) or not start_url.startswith(("http://", "https://")):
-        raise utils.ConfigError(
-            "Конфигурация профиля: «start_url» должен начинаться с http:// или https://."
-        )
+        data: Dict[str, Any] = {}
+    else:
+        data = utils.read_json_file(path, what="Конфигурация профиля")
+    # Единые правила с мастером создания: та же валидация, что и при записи config.json.
+    config = app_config.validate_config(data)
+    if config.get("window") is not None:
+        config["window"] = tuple(config["window"])
     return config
 
 
