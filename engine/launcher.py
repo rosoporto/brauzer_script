@@ -244,7 +244,7 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
             kind = "прямое соединение" if proxy is None else f"прокси {utils.mask_proxy(proxy)}"
             print(
                 f"Сеть OK ({kind}): выходной IP {check['exit_ip']}, "
-                f"задержка ipify {check['latency_ms']} мс, Pinterest HTTP {check['pinterest_status']}"
+                f"задержка ipify {check['latency_ms']} мс, Pinterest HTTP {check['pinterest_status'] or 'нет ответа'}"
             )
             if check.get("warning"):
                 print(f"[ВНИМАНИЕ] {check['warning']}")

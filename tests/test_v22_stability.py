@@ -26,7 +26,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from engine import backup, fingerprint_manager, launcher, utils  # noqa: E402
+from engine import backup, fingerprint_manager, launcher, proxy_checker, utils  # noqa: E402
 from engine.socks_bridge import LocalSocks5Bridge  # noqa: E402
 
 SECRET = "s3cr3t-value"
@@ -357,6 +357,44 @@ class LauncherHelpersTest(unittest.TestCase):
         with self.assertRaises(SystemExit) as ctx:
             launcher.main(["someprofile", "--close-after", "-5"])
         self.assertEqual(ctx.exception.code, 2)
+
+
+class PinterestTransientRetryTest(unittest.TestCase):
+    """Транзиентный отказ upstream к pinterest.com:443 не должен давать FAIL,
+    если выходной IP уже получен (кейс cheese: ConnectTimeout на HEAD)."""
+
+    def _fake_session(self, head_effects):
+        ip_resp = SimpleNamespace(
+            status_code=200, text="203.0.113.7", raise_for_status=lambda: None
+        )
+        sess = mock.Mock()
+        sess.get.return_value = ip_resp
+        sess.head.side_effect = head_effects
+        return sess
+
+    _PROXY = {"server": "socks5://1.2.3.4:1080", "username": "u", "password": "p"}
+
+    def test_retry_then_success(self):
+        sess = self._fake_session(
+            [ConnectionError("refused"), SimpleNamespace(status_code=308)]
+        )
+        with mock.patch("requests.Session", return_value=sess):
+            result = proxy_checker.check_proxy(self._PROXY)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["pinterest_ok"])
+        self.assertEqual(sess.head.call_count, 2)
+
+    def test_all_attempts_fail_is_partial_not_fail(self):
+        sess = self._fake_session([ConnectionError("connect timed out")] * 3)
+        with mock.patch("requests.Session", return_value=sess):
+            result = proxy_checker.check_proxy(self._PROXY)
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["pinterest_ok"])
+        self.assertIsNone(result["pinterest_status"])
+        self.assertIsNone(result["error"])
+        self.assertIn("после 3 попыток", result["warning"])
+        self.assertIn("PARTIAL", proxy_checker.format_result(result))
+        self.assertEqual(sess.head.call_count, 3)
 
 
 if __name__ == "__main__":

@@ -73,6 +73,11 @@ def check_proxy(
     ответил любым HTTP-статусом, кроме 407. pinterest_ok=True только при статусе
     < 400; при >= 400 дополнительно выставляется warning (страница отвечает
     ошибкой/блоком/рейтлимитом), но ok остаётся True: сеть не виновата.
+    HEAD-запрос до Pinterest повторяется до 3 раз при ошибках подключения; если все
+    попытки упали (транзиентный таймаут/отказ upstream именно к pinterest.com),
+    это тоже PARTIAL с warning, а не FAIL: выходной IP уже доказывает, что
+    прокси работает, а единичный сбой маршрута к Pinterest не должен
+    блокировать запуск (браузер покажет недоступность страницы сам).
     latency_ms — время запроса к сервису определения IP (ipify), не к Pinterest.
     """
     import requests
@@ -108,13 +113,34 @@ def check_proxy(
             logger.warning("Проверка прокси: не получен выходной IP (%s)", result["error"])
         return result
 
-    try:
-        head = session.head(
-            PINTEREST_URL,
-            proxies=proxies,
-            timeout=timeout,
-            allow_redirects=False,
+    # Pinterest HEAD: повторы при транзиентных отказах подключения.
+    # Выходной IP выше уже доказывает, что цепочка прокси работает; единичный
+    # таймаут/отказ upstream именно к pinterest.com:443 (на практике у
+    # SOCKS-провайдеров случается) — не доказательство мёртвого прокси.
+    head = None
+    last_error: Optional[Exception] = None
+    for attempt in range(3):
+        try:
+            head = session.head(
+                PINTEREST_URL,
+                proxies=proxies,
+                timeout=timeout,
+                allow_redirects=False,
+            )
+            break
+        except Exception as exc:
+            last_error = exc
+            if attempt < 2:
+                time.sleep(1 + attempt)  # 1с, затем 2с между попытками
+    if head is None:
+        detail = _describe_error(last_error) if last_error is not None else "нет ответа"
+        result["warning"] = (
+            f"Pinterest недоступен после 3 попыток ({detail}), "
+            "но выходной IP получен — прокси работает (PARTIAL, не FAIL)"
         )
+        if logger:
+            logger.warning("Проверка прокси: %s", result["warning"])
+    else:
         result["pinterest_status"] = head.status_code
         if head.status_code == 407:
             result["error"] = _describe_error(Exception("407 Proxy Authentication Required"))
@@ -127,18 +153,16 @@ def check_proxy(
             )
             if logger:
                 logger.warning("Проверка прокси: %s", result["warning"])
-    except Exception as exc:
-        result["error"] = _describe_error(exc)
-        if logger:
-            logger.warning("Проверка прокси: Pinterest недоступен (%s)", result["error"])
-        return result
 
     result["ok"] = True
     if logger:
         mode = "прямое соединение" if proxy is None else f"прокси {utils.mask_proxy(proxy)}"
         logger.info(
             "Проверка сети OK (%s): IP %s, %s мс, Pinterest HTTP %s",
-            mode, result["exit_ip"], result["latency_ms"], result["pinterest_status"],
+            mode,
+            result["exit_ip"],
+            result["latency_ms"],
+            result["pinterest_status"] if result["pinterest_status"] is not None else "нет ответа",
         )
     return result
 
