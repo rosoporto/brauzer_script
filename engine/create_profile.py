@@ -32,7 +32,9 @@ PROXY_HELP = (
     "  http://ip:port:login:password\n"
     "  ip:port:login:password\n"
     "  http://login:password@ip:port\n"
-    "  socks5://ip:port            (только без логина и пароля)\n"
+    "  socks5://ip:port            (без авторизации)\n"
+    "  socks5://ip:port:login:password\n"
+    "  socks5://login:password@ip:port\n"
     "  пустая строка               (без прокси)"
 )
 
@@ -70,6 +72,23 @@ def make_todo_text(name: str, proxy_raw: str) -> str:
     )
 
 
+def _generate_profile_fingerprint(profile_dir: Path, config: Dict[str, Any]) -> Dict[str, Any]:
+    """Генерирует fingerprint.json профиля по его config.json (ОС и окно).
+
+    Требует portable-runtime (патчи путей camoufox и подготовка fpgen-модели).
+    Вызывается внутри транзакционной сборки профиля: при ошибке временный
+    каталог удаляется целиком, незавершённого профиля не остаётся.
+    """
+    from engine import fingerprint_manager, portable
+
+    portable.install_runtime()
+    return fingerprint_manager.save_profile_fingerprint(
+        profile_dir,
+        target_os=config.get("os") or "windows",
+        window_size=config.get("window") or "1920x1080",
+    )
+
+
 def _default_config() -> Dict[str, Any]:
     config = app_config.default_config()
     config["created_at"] = datetime.now().isoformat(timespec="seconds")
@@ -99,6 +118,7 @@ def create_profile(
     *,
     config_overrides: Optional[Dict[str, Any]] = None,
     log: Optional[list] = None,
+    make_fingerprint: bool = True,
 ) -> Path:
     """Создаёт профиль. Возвращает путь к папке профиля."""
     messages: List[str] = log if log is not None else []
@@ -143,6 +163,12 @@ def create_profile(
         # config.json — зафиксированные параметры запуска
         utils.atomic_write_json(tmp_dir / utils.CONFIG_FILENAME, config)
 
+        # fingerprint.json — переносимый аппаратный отпечаток под целевую ОС
+        # и окно из config.json (генерируется до rename: профиль сразу
+        # появляется в profiles/ с отпечатком, миграция при запуске не нужна)
+        if make_fingerprint:
+            _generate_profile_fingerprint(tmp_dir, config)
+
         # start.bat — запуск в один клик
         start_bat = tmp_dir / utils.START_BAT_NAME
         start_bat.write_text(START_BAT_TEMPLATE, encoding="utf-8", newline="\r\n")
@@ -156,6 +182,8 @@ def create_profile(
     except BaseException:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
+    if make_fingerprint:
+        messages.append(f"Отпечаток: {profile_dir / utils.FINGERPRINT_FILENAME}")
     messages.append(f"Чек-лист: {profile_dir / 'todo.md'}")
 
     messages.append(f"Профиль создан: {profile_dir}")
@@ -244,6 +272,37 @@ def _interactive() -> int:
     return 0
 
 
+def _regenerate_fingerprint(profile_arg: str) -> int:
+    """--regenerate-fp: перегенерировать fingerprint.json существующего профиля.
+
+    Профиль можно задать путём или именем из profiles/. Существующий (даже
+    повреждённый) fingerprint.json перезаписывается атомарно — в этом смысл
+    команды. ОС и окно берутся из config.json профиля.
+    """
+    candidate = Path(profile_arg).expanduser()
+    profile_dir = candidate if candidate.exists() else utils.PROFILES_DIR / profile_arg
+    if not profile_dir.is_dir():
+        print(f"[ОШИБКА] Профиль не найден: {profile_arg}")
+        return 2
+    config_path = profile_dir / utils.CONFIG_FILENAME
+    try:
+        data = utils.read_json_file(config_path, what="Конфигурация профиля") if config_path.exists() else {}
+        config = app_config.validate_config(data)
+        fp_config = _generate_profile_fingerprint(profile_dir, config)
+    except (utils.PortableError, OSError) as exc:
+        print(f"[ОШИБКА] {exc}")
+        return 1
+    except Exception as exc:  # генерация fpgen/camoufox — показываем как ошибку команды
+        print(f"[ОШИБКА] Не удалось перегенерировать отпечаток: {exc}")
+        return 1
+    print(f"Отпечаток перегенерирован: {profile_dir / utils.FINGERPRINT_FILENAME}")
+    print(
+        f"OS={config.get('os')}, окно={config.get('window')}, "
+        f"GPU: {fp_config.get('webGl:renderer', 'unknown')}"
+    )
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Создание профиля Camoufox.")
     parser.add_argument("--name", help="Имя профиля (папка в profiles/)")
@@ -255,7 +314,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--headless", action="store_true", help="Запускать без окна")
     parser.add_argument("--no-geoip", action="store_true", help="Не подстраивать локаль/таймзону по IP")
     parser.add_argument("--yes", action="store_true", help="Без подтверждения и предупреждений")
+    parser.add_argument(
+        "--regenerate-fp",
+        metavar="ПРОФИЛЬ",
+        help="Перегенерировать fingerprint.json существующего профиля "
+        "(путь к папке или имя из profiles/) и выйти",
+    )
     args = parser.parse_args(argv)
+
+    if args.regenerate_fp is not None:
+        return _regenerate_fingerprint(args.regenerate_fp)
 
     if not args.name:
         return _interactive()

@@ -17,6 +17,8 @@ import os
 import re
 import sys
 import tempfile
+import traceback
+import uuid
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -34,6 +36,7 @@ LOG_FILE = LOGS_DIR / "launcher.log"
 
 CONFIG_FILENAME = "config.json"
 PROXY_FILENAME = "proxy.json"
+FINGERPRINT_FILENAME = "fingerprint.json"
 BROWSER_DATA_DIRNAME = "browser_data"
 START_BAT_NAME = "start.bat"
 SESSION_LOCK_NAME = "profile.session.lock"
@@ -98,17 +101,26 @@ def setup_logging(profile_name: Optional[str] = None) -> logging.Logger:
 
     logger.info("=" * 70)
     logger.info(
-        "Старт: Python %s | проект %s | профиль %s",
+        "Старт: Python %s | проект %s | профиль %s | сессия %s",
         sys.version.split()[0],
         ROOT,
         profile_name or "-",
+        uuid.uuid4().hex[:8],
     )
     return logger
 
 
-def log_exception(logger: logging.Logger, message: str, exc: BaseException) -> None:
-    logger.error("%s: %s", message, exc)
-    logger.error("Трассировка:", exc_info=exc)
+def log_exception(
+    logger: logging.Logger,
+    message: str,
+    exc: BaseException,
+    secrets=(),
+) -> None:
+    """Лог исключения с маскированием: ни текст исключения, ни трассировка
+    не должны нести пароли прокси (URL с авторизацией могут попасть в
+    сообщение об ошибке сети/браузера)."""
+    logger.error("%s: %s", message, scrub_secrets(str(exc), secrets))
+    logger.error("Трассировка:\n%s", masked_traceback(exc, secrets))
 
 
 # --------------------------------------------------------------------------- #
@@ -131,6 +143,24 @@ def mask_proxy(proxy: Optional[Dict[str, Any]]) -> str:
 def mask_text(text: str) -> str:
     """Маскирует пароль внутри произвольной строки вида scheme://user:pass@host."""
     return re.sub(r"(://[^:/@\s]+:)[^@\s]+(@)", r"\1***\2", text)
+
+
+def scrub_secrets(text: str, secrets=()) -> str:
+    """Централизованная чистка текста перед логом/консолью: сначала URL-маска,
+    затем дословная замена известных секретов (пароль может оказаться в тексте
+    не как часть URL — например, в repr словаря прокси)."""
+    out = mask_text(str(text))
+    for secret in secrets or ():
+        value = str(secret or "")
+        if len(value) >= 4:
+            out = out.replace(value, "***")
+    return out
+
+
+def masked_traceback(exc: BaseException, secrets=()) -> str:
+    """Отформатированная трассировка с той же чисткой, что и у scrub_secrets."""
+    raw = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    return scrub_secrets(raw, secrets)
 
 
 # --------------------------------------------------------------------------- #
@@ -191,10 +221,16 @@ def parse_proxy(raw: str) -> Optional[Dict[str, str]]:
         ip:port:login:password              — http://login:password@ip:port
         http://ip:port:login:password       — то же, схема указана явно
         http://login:password@ip:port       — стандартная форма
-        socks5://ip:port                    — только без авторизации
+        socks5://ip:port                    — без авторизации
+        socks5://ip:port:login:password     — с авторизацией (через локальный мост)
+        socks5://login:password@ip:port     — стандартная форма с авторизацией
+        socks5h://…                         — то же, что socks5 (мост всегда пробрасывает
+                                              домен внешнему прокси, DNS не утекает)
 
-    Ограничение движка: Firefox/Playwright не умеет SOCKS5 с логином и паролем,
-    поэтому такая строка отклоняется с подсказкой использовать HTTP-прокси.
+    Firefox/Playwright не умеет SOCKS5 с логином и паролем напрямую, поэтому
+    launcher для авторизованного SOCKS5 поднимает локальный мост
+    (engine/socks_bridge.py) и передаёт браузеру socks5://127.0.0.1:<порт>
+    без авторизации. Здесь строка только разбирается и валидируется.
     """
     text = (raw or "").strip()
     if not text:
@@ -203,7 +239,8 @@ def parse_proxy(raw: str) -> Optional[Dict[str, str]]:
         raise ProxyError(
             "Строка прокси не должна содержать пробелов. "
             "Ожидается один из форматов: http://ip:port:login:password, "
-            "ip:port:login:password, http://login:password@ip:port, socks5://ip:port."
+            "ip:port:login:password, http://login:password@ip:port, "
+            "socks5://ip:port, socks5://login:password@ip:port."
         )
 
     scheme = "http"
@@ -214,12 +251,7 @@ def parse_proxy(raw: str) -> Optional[Dict[str, str]]:
         if scheme not in SUPPORTED_SCHEMES:
             raise ProxyError(
                 f"Неизвестная схема прокси «{scheme}://». "
-                "Поддерживаются http, https и socks5 (socks5 — без авторизации)."
-            )
-        if scheme == "socks5h":
-            raise ProxyError(
-                "Схема socks5h не поддерживается движком Firefox. "
-                "Используйте socks5://ip:port (без логина и пароля) или HTTP-прокси."
+                "Поддерживаются http, https, socks5 и socks5h."
             )
     rest = rest.strip().rstrip("/")
 
@@ -244,7 +276,9 @@ def parse_proxy(raw: str) -> Optional[Dict[str, str]]:
             raise ProxyError(
                 "Не удалось разобрать строку прокси. Допустимые форматы: "
                 "http://ip:port:login:password, ip:port:login:password, "
-                "http://login:password@ip:port, socks5://ip:port, либо пусто — без прокси."
+                "http://login:password@ip:port, socks5://ip:port, "
+                "socks5://ip:port:login:password, socks5://login:password@ip:port, "
+                "либо пусто — без прокси."
             )
 
     host, sep, port_text = hostport.rpartition(":")
@@ -259,15 +293,6 @@ def parse_proxy(raw: str) -> Optional[Dict[str, str]]:
     if not 1 <= port <= 65535:
         raise ProxyError(f"Порт прокси {port} вне диапазона 1–65535.")
 
-    if scheme in ("socks5", "socks5h") and username:
-        raise ProxyError(
-            "SOCKS5 с логином и паролем не поддерживается движком Firefox/Playwright.\n"
-            "Варианты:\n"
-            "  1) возьмите у провайдера HTTP-прокси (обычно тот же прокси на другом порту) "
-            "и укажите http://ip:port:login:password;\n"
-            "  2) используйте socks5://ip:port без авторизации."
-        )
-
     proxy: Dict[str, str] = {"server": f"{scheme}://{host}:{port}"}
     if username:
         proxy["username"] = username
@@ -279,8 +304,18 @@ def load_proxy(profile_dir: Path) -> Optional[Dict[str, str]]:
     """Читает proxy.json профиля. Повреждённый файл не перезаписывается."""
     path = profile_dir / PROXY_FILENAME
     if not path.exists():
-        # Отсутствующий файл трактуем как «прокси не настроен», но сообщаем об этом.
-        return None
+        # Fail-closed: отсутствие файла НЕ означает «без прокси». Явный режим
+        # без прокси — существующий proxy.json с пустым raw (так пишет мастер).
+        # Отсутствующий файл — почти всегда потеря при синхронизации/
+        # восстановлении/повреждении ФС, и незаметный переход на прямое
+        # соединение при привязанном к прокси аккаунте недопустим.
+        raise ConfigError(
+            f"Настройки прокси: файл {path} не найден — запуск отменён. "
+            "Профиль без прокси задаётся существующим proxy.json с пустым "
+            "полем raw (как создаёт мастер), а не отсутствующим файлом; "
+            "файл мог потеряться при синхронизации или восстановлении "
+            "из бэкапа. Восстановите proxy.json или создайте профиль заново."
+        )
     data = read_json_file(path, what="Настройки прокси")
 
     raw = data.get("raw")

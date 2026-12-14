@@ -2,7 +2,7 @@
 
 Архив: backups/backup_YYYY-MM-DD_HH-MM.zip
 Внутри — только то, что нужно для восстановления доступа к аккаунтам:
-  proxy.json, config.json, todo.md,
+  proxy.json, config.json, fingerprint.json, todo.md,
   browser_data/cookies.sqlite* (через sqlite backup API — безопасно
   даже при открытом браузере), logins.json, key4.db, prefs.js,
   browser_data/storage/default/**, плюс manifest.json со статусом каждого файла.
@@ -15,7 +15,11 @@
 - если что-то пропущено или скопировано деградированно (сырая копия
   cookies вместо sqlite backup, профиль был открыт во время бэкапа) —
   main() возвращает 3 (частичная копия), а не 0, и печатает список проблем;
+- перед созданием архива проверяется свободное место на диске (оценка по исходным файлам);
 - после записи архив перепроверяется zipfile.testzip(); провал integrity —
+- готовность архива к восстановлению проверяется отдельно: backup.py --verify <zip>
+  (manifest, обязательные файлы профилей, JSON, fingerprint по строгой валидации,
+  integrity_check cookies.sqlite) — read-only, ничего не распаковывает;
   ошибка создания (exit 1).
 Транзакционной согласованности живого профиля бэкап НЕ даёт: файлы при
 открытом браузере копируются по одному в разные моменты времени. Для
@@ -30,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -46,7 +51,7 @@ from engine import utils  # noqa: E402
 
 BACKUPS_DIR = utils.ROOT / "backups"
 
-PROFILE_FILES = ("proxy.json", "config.json", "todo.md")
+PROFILE_FILES = ("proxy.json", "config.json", "fingerprint.json", "todo.md")
 BROWSER_FILES = ("logins.json", "key4.db", "prefs.js")
 COOKIES_NAME = "cookies.sqlite"
 STORAGE_SUBDIR = Path("storage") / "default"
@@ -196,7 +201,113 @@ def _add_profile(zf: zipfile.ZipFile, profile_dir: Path, stats: BackupStats, log
     if storage.is_dir():
         for path in sorted(storage.rglob("*")):
             if path.is_file():
-                _add_file(zf, path, f"{prefix}/browser_data/{path.relative_to(data)}", stats, logger)
+                _add_file(zf, path, f"{prefix}/browser_data/{path.relative_to(data).as_posix()}", stats, logger)
+
+
+def _estimate_backup_bytes(profile_dirs: List[Path]) -> int:
+    """Верхняя оценка размера архива по исходным файлам (ZIP сожмёт, запас не вредит)."""
+    total = 0
+    for profile_dir in profile_dirs:
+        for name in PROFILE_FILES:
+            path = profile_dir / name
+            if path.exists():
+                total += path.stat().st_size
+        data = profile_dir / utils.BROWSER_DATA_DIRNAME
+        if not data.is_dir():
+            continue
+        candidates = [data / COOKIES_NAME, data / (COOKIES_NAME + "-wal"), data / (COOKIES_NAME + "-shm")]
+        candidates += [data / name for name in BROWSER_FILES]
+        for path in candidates:
+            if path.exists():
+                total += path.stat().st_size
+        storage = data / STORAGE_SUBDIR
+        if storage.is_dir():
+            total += sum(p.stat().st_size for p in storage.rglob("*") if p.is_file())
+    return total
+
+
+def verify_backup(archive_path: Path) -> dict:
+    """Read-only проверка, что из архива реально можно восстановиться.
+
+    Проверяет: целостность ZIP (testzip), наличие и парсинг manifest.json,
+    соответствие manifest-записей фактическому содержимому, обязательные
+    файлы каждого профиля из manifest (proxy/config/fingerprint/todo),
+    валидность JSON критичных файлов (для fingerprint — та же строгая
+    валидация, что при запуске) и integrity_check cookies.sqlite.
+    Ничего не пишет и не распаковывает в профили. Возвращает
+    {"ok", "problems", "profiles", "files"}.
+    """
+    problems: List[str] = []
+    archive_path = Path(archive_path)
+    try:
+        zf = zipfile.ZipFile(archive_path, "r")
+    except (OSError, zipfile.BadZipFile) as exc:
+        return {"ok": False, "problems": [f"архив не открывается: {exc}"], "profiles": [], "files": 0}
+    with zf:
+        bad = zf.testzip()
+        if bad is not None:
+            problems.append(f"битая запись ZIP: {bad}")
+        names = zf.namelist()
+        name_set = set(names)
+        manifest = None
+        if "manifest.json" not in name_set:
+            problems.append("отсутствует manifest.json")
+        else:
+            try:
+                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            except (ValueError, UnicodeDecodeError) as exc:
+                problems.append(f"manifest.json не парсится: {exc}")
+        profiles: List[str] = []
+        if isinstance(manifest, dict):
+            profiles = [str(p) for p in manifest.get("profiles", [])]
+            for entry in manifest.get("files", []):
+                entry_path = entry.get("path") if isinstance(entry, dict) else None
+                if entry_path and entry_path not in name_set:
+                    problems.append(f"manifest обещает файл, которого нет в архиве: {entry_path}")
+        if not profiles:
+            profiles = sorted({n.split("/")[1] for n in names if n.startswith("profiles/") and len(n.split("/")) > 2})
+        for profile_name in profiles:
+            prefix = f"profiles/{profile_name}"
+            for required in PROFILE_FILES:
+                if f"{prefix}/{required}" not in name_set:
+                    problems.append(f"профиль {profile_name}: отсутствует {required}")
+            for json_name in ("proxy.json", "config.json", "fingerprint.json"):
+                arc = f"{prefix}/{json_name}"
+                if arc not in name_set:
+                    continue
+                try:
+                    parsed = json.loads(zf.read(arc).decode("utf-8"))
+                except (ValueError, UnicodeDecodeError) as exc:
+                    problems.append(f"{arc}: невалидный JSON ({exc})")
+                    continue
+                if json_name == "fingerprint.json":
+                    from engine import fingerprint_manager
+
+                    try:
+                        fingerprint_manager._validate_payload(parsed, Path(arc))
+                    except fingerprint_manager.FingerprintError as exc:
+                        problems.append(f"{arc}: {exc}")
+            cookies_arc = f"{prefix}/browser_data/{COOKIES_NAME}"
+            if cookies_arc in name_set:
+                tmp = None
+                try:
+                    fd, tmp_name = tempfile.mkstemp(prefix="verify-cookies-", suffix=".sqlite")
+                    tmp = Path(tmp_name)
+                    with open(fd, "wb") as fh:
+                        fh.write(zf.read(cookies_arc))
+                    conn = sqlite3.connect(f"file:{tmp}?mode=ro", uri=True)
+                    try:
+                        row = conn.execute("PRAGMA integrity_check").fetchone()
+                    finally:
+                        conn.close()
+                    if not row or row[0] != "ok":
+                        problems.append(f"{cookies_arc}: integrity_check вернул {row!r}")
+                except (OSError, sqlite3.Error) as exc:
+                    problems.append(f"{cookies_arc}: проверка sqlite не пройдена ({exc})")
+                finally:
+                    if tmp is not None:
+                        tmp.unlink(missing_ok=True)
+    return {"ok": not problems, "problems": problems, "profiles": profiles, "files": len(names)}
 
 
 def create_backup(
@@ -207,6 +318,18 @@ def create_backup(
 ) -> BackupResult:
     """Создаёт архив и возвращает BackupResult. Поднимает OSError при проблемах с записью/integrity."""
     BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
+    # Место на диске проверяем ДО создания архива: partial-запись при
+    # переполнении хуже честного отказа с понятной причиной.
+    needed = _estimate_backup_bytes(profile_dirs)
+    try:
+        free = shutil.disk_usage(BACKUPS_DIR).free
+    except OSError:
+        free = None
+    if free is not None and free < needed:
+        raise OSError(
+            f"Недостаточно свободного места в {BACKUPS_DIR}: нужно ~{needed / 1e6:.1f} МБ "
+            f"(оценка по исходным файлам), свободно {free / 1e6:.1f} МБ. Архив не создан."
+        )
     stamp = (when or datetime.now()).strftime("%Y-%m-%d_%H-%M")
     archive = BACKUPS_DIR / f"backup_{stamp}.zip"
     suffix = 2
@@ -246,9 +369,33 @@ def main(argv: Optional[List[str]] = None) -> int:
         "Exit: 0 — полный, 3 — частичный (см. manifest.json в архиве), 1 — не создан, 2 — не найден профиль."
     )
     parser.add_argument("profile", nargs="?", help="Имя профиля (по умолчанию — все)")
+    parser.add_argument(
+        "--verify",
+        metavar="АРХИВ",
+        help="Read-only проверка существующего архива: можно ли из него восстановиться "
+        "(manifest, обязательные файлы, JSON, cookies.sqlite). Exit 0 — годен, 1 — проблемы.",
+    )
     args = parser.parse_args(argv)
 
     logger = utils.setup_logging("backup")
+
+    if args.verify is not None:
+        archive = Path(args.verify)
+        if not archive.is_file():
+            print(f"[ОШИБКА] Архив не найден: {archive}")
+            return EXIT_CREATE_FAILED
+        result = verify_backup(archive)
+        print(f"Проверка архива: {archive}")
+        print(f"  профилей: {', '.join(result['profiles']) or '—'}; файлов: {result['files']}")
+        if result["ok"]:
+            print("  ИТОГ: архив годен к восстановлению (manifest, обязательные файлы, JSON и cookies.sqlite в порядке).")
+            logger.info("Backup verify OK: %s", archive)
+            return 0
+        print("  ИТОГ: архив НЕ годен, проблемы:")
+        for problem in result["problems"]:
+            print(f"    - {problem}")
+        logger.warning("Backup verify FAILED: %s (%s проблем)", archive, len(result["problems"]))
+        return EXIT_CREATE_FAILED
 
     if args.profile:
         candidate = Path(args.profile)
@@ -268,7 +415,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     print("БЭКАП ПРОФИЛЕЙ CAMOUFOX")
     print("=" * 60)
     print(f"Профилей в архиве: {len(profiles)}")
-    print("Включается только: proxy.json, config.json, todo.md, cookies.sqlite*,")
+    print("Включается только: proxy.json, config.json, fingerprint.json, todo.md, cookies.sqlite*,")
     print("logins.json, key4.db, prefs.js, storage/default/ (без кэша) + manifest.json.")
     print()
     print("ВНИМАНИЕ: в архиве пароли прокси и живые сессии аккаунтов в открытом виде!")

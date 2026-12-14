@@ -145,6 +145,13 @@ if ($Direction -eq 'ToWork') {
     $Dest   = $MotherPath
 }
 
+# --- Защита от source == dest: зеркало каталога самого в себя запрещено ---
+$SourceFull = [System.IO.Path]::GetFullPath($Source).TrimEnd('\')
+$DestFull = [System.IO.Path]::GetFullPath($Dest).TrimEnd('\')
+if ($SourceFull.Equals($DestFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "Источник и приёмник синхронизации совпадают ($SourceFull): зеркальное копирование каталога самого в себя запрещено."
+}
+
 # --- Выбор режима ---
 $UseMirror = $false
 $MergePairs = @()
@@ -217,6 +224,68 @@ if ($Direction -eq 'ToWork' -and -not $Full) {
     }
 }
 
+# --- Защита профилей от sync при запущенном браузере (P0-02, частично) ---
+# Режимы с профилями: слияние FromWork (profiles+backups) и -Full (зеркало всего).
+# Полная транзакционная sync с журналом версий здесь НЕ реализуется; обязательный
+# минимум — не копировать профиль, пока он открыт в любой из копий (иначе robocopy
+# может собрать несогласованный набор файлов сессии). Проба: (1) OS-блокировка нашего
+# profile.session.lock (msvcrt byte-lock из launcher, проба через .NET FileStream.Lock
+# на байт 0), (2) процесс camoufox.exe, в командной строке которого есть путь профиля.
+$ProfilesTouched = ($MergePairs -contains 'profiles') -or $Full
+if ($ProfilesTouched) {
+    function Test-ProfileLocked([string]$ProfileDir) {
+        $lockPath = Join-Path $ProfileDir 'profile.session.lock'
+        if (-not (Test-Path -LiteralPath $lockPath)) { return $false }
+        $fs = $null
+        try {
+            $fs = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite)
+            if ($fs.Length -gt 0) {
+                try { $fs.Lock(0, 1); $fs.Unlock(0, 1) } catch { return $true }
+            }
+        } catch {
+            # Открыть не смогли (шаринг/права) — не считаем занятым по этой пробе,
+            # вторая проба по процессу ниже всё равно сработает для живого браузера.
+        } finally {
+            if ($null -ne $fs) { $fs.Dispose() }
+        }
+        return $false
+    }
+    $CamoufoxCmdLines = @()
+    try {
+        $CamoufoxCmdLines = @(Get-CimInstance Win32_Process -Filter "Name='camoufox.exe'" -ErrorAction SilentlyContinue | ForEach-Object { $_.CommandLine })
+    } catch { }
+    function Test-ProfileRunningProcess([string]$ProfileDir) {
+        $needle = $ProfileDir.TrimEnd('\').ToLower().Replace('/', '\')
+        foreach ($cl in $CamoufoxCmdLines) {
+            if ($cl -and $cl.ToLower().Replace('/', '\').Contains($needle)) { return $true }
+        }
+        return $false
+    }
+    $LockedProfiles = @()
+    foreach ($rootPath in @($Source, $Dest)) {
+        $profilesDir = Join-Path $rootPath 'profiles'
+        if (Test-Path -LiteralPath $profilesDir) {
+            foreach ($prof in Get-ChildItem -LiteralPath $profilesDir -Directory) {
+                if ((Test-ProfileLocked $prof.FullName) -or (Test-ProfileRunningProcess $prof.FullName)) {
+                    $LockedProfiles += $prof.FullName
+                }
+            }
+        }
+    }
+    if ($LockedProfiles.Count -gt 0) {
+        if ($DryRun) {
+            Write-Host "ВНИМАНИЕ (dry-run): профили выглядят запущенными, настоящий sync был бы остановлен:" -ForegroundColor Yellow
+            $LockedProfiles | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }
+            Write-Host "Закройте окна браузеров этих профилей перед синхронизацией.`n" -ForegroundColor Yellow
+        } else {
+            Write-Host "Синхронизация остановлена: следующие профили запущены (копирование открытой сессии может дать несогласованный набор файлов):" -ForegroundColor Red
+            $LockedProfiles | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+            Write-Host "Закройте окна браузеров этих профилей в обеих копиях и повторите.`n" -ForegroundColor Red
+            exit 2
+        }
+    }
+}
+
 $WorstCode = 0
 
 function Invoke-Robo {
@@ -226,12 +295,12 @@ function Invoke-Robo {
 }
 
 if ($UseMirror) {
-    $RoboArgs = @($Source, $Dest, '/MIR', '/R:2', '/W:3', '/NP', '/XD') + $ExcludeDirs + @('/XF', '*.pyc', '*.pyo')
+    $RoboArgs = @($Source, $Dest, '/MIR', '/R:2', '/W:3', '/NP', '/XD') + $ExcludeDirs + @('/XF', '*.pyc', '*.pyo', '.env')
     if ($DryRun) { $RoboArgs += '/L' }
     Invoke-Robo -RoboArgs $RoboArgs
 } elseif ($CodeMerge) {
     # Слияние кода без /MIR: /E копирует новое/изменённое, /XO не перезаписывает файлы новее на приёмнике
-    $RoboArgs = @($Source, $Dest, '/E', '/XO', '/R:2', '/W:3', '/NP', '/XD') + $ExcludeDirs + @('/XF', '*.pyc', '*.pyo')
+    $RoboArgs = @($Source, $Dest, '/E', '/XO', '/R:2', '/W:3', '/NP', '/XD') + $ExcludeDirs + @('/XF', '*.pyc', '*.pyo', '.env')
     if ($DryRun) { $RoboArgs += '/L' }
     Invoke-Robo -RoboArgs $RoboArgs
 } else {
@@ -247,7 +316,7 @@ if ($UseMirror) {
         }
         Write-Host "Слияние: $SrcSub -> $DstSub" -ForegroundColor Cyan
         Write-Host "  Внимание: перед слиянием профилей закройте браузер на рабочей копии." -ForegroundColor Yellow
-        $RoboArgs = @($SrcSub, $DstSub, '/E', '/R:2', '/W:3', '/NP', '/XF', '*.pyc', '*.pyo')
+        $RoboArgs = @($SrcSub, $DstSub, '/E', '/R:2', '/W:3', '/NP', '/XF', '*.pyc', '*.pyo', '.env')
         if ($DryRun) { $RoboArgs += '/L' }
         Invoke-Robo -RoboArgs $RoboArgs
     }

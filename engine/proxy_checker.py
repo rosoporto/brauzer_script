@@ -32,12 +32,20 @@ def _requests_proxies(proxy: Optional[Dict[str, str]]) -> Optional[Dict[str, str
     server = proxy.get("server", "")
     username = proxy.get("username") or ""
     password = proxy.get("password") or ""
+    parsed = urlparse(server)
+    scheme = parsed.scheme
+    if scheme == "socks5":
+        # socks5h: резолвинг доменов — на стороне прокси (нет утечки DNS).
+        # Авторизацию SOCKS5 (RFC 1929) requests/PySocks выполняет напрямую,
+        # локальный мост для проверки не нужен.
+        scheme = "socks5h"
     if username:
-        parsed = urlparse(server)
         auth = quote(username, safe="")
         if password:
             auth += ":" + quote(password, safe="")
-        server = f"{parsed.scheme}://{auth}@{parsed.netloc}{parsed.path}"
+        server = f"{scheme}://{auth}@{parsed.netloc}{parsed.path}"
+    elif scheme != parsed.scheme:
+        server = f"{scheme}://{parsed.netloc}{parsed.path}"
     return {"http": server, "https": server}
 
 

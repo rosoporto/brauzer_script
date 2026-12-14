@@ -5,6 +5,10 @@
   2. захватить блокировку профиля (msvcrt) и проверить parent.lock браузера;
   3. прочитать config.json и proxy.json с понятными ошибками;
   4. применить portable-патчи (локальные пути camoufox, GeoIP, maxminddb);
+  4b. загрузить fingerprint.json профиля (мигрировать старый профиль один раз;
+     повреждённый файл — стоп с кодом 3, без перезаписи);
+  4c. для SOCKS5 с авторизацией поднять локальный SOCKS5-мост на 127.0.0.1
+     (engine/socks_bridge.py), браузеру дать socks5://127.0.0.1:<порт>;
   5. открыть persistent-контекст на browser_data/ профиля, взять существующую
      вкладку (browser.pages[0]) и открыть стартовую страницу;
   6. держать процесс, пока пользователь не закроет окно, и корректно закрыть
@@ -26,8 +30,11 @@ if __package__ in (None, ""):
     # чтобы работал `from engine import ...`.
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from urllib.parse import urlparse  # noqa: E402
+
 from engine import config as app_config  # noqa: E402
-from engine import portable, proxy_checker, utils  # noqa: E402
+from engine import fingerprint_manager, portable, proxy_checker, utils  # noqa: E402
+from engine.socks_bridge import LocalSocks5Bridge  # noqa: E402
 
 # Дефолты и валидация конфигурации — единый engine/config.py (validate_config).
 # Отдельного DEFAULT_CONFIG здесь больше нет: раньше дефолты launcher и мастера
@@ -71,12 +78,21 @@ def _resolve_profile(arg: str) -> Path:
     )
 
 
+def _is_socks_auth(proxy: Optional[Dict[str, str]]) -> bool:
+    """SOCKS5/SOCKS5H с логином и паролем: браузеру нужен локальный мост."""
+    if not proxy or not proxy.get("username"):
+        return False
+    scheme = proxy.get("server", "").split("://", 1)[0].lower()
+    return scheme in ("socks5", "socks5h")
+
+
 def _launch_kwargs(
     profile_dir: Path,
     config: Dict[str, Any],
     proxy: Optional[Dict[str, str]],
     browser_path: Optional[Path],
     geoip: bool,
+    fp_config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     kwargs: Dict[str, Any] = {
         "persistent_context": True,
@@ -91,6 +107,13 @@ def _launch_kwargs(
         kwargs["window"] = config["window"]
     if config.get("locale"):
         kwargs["locale"] = config["locale"]
+    if fp_config:
+        # Закреплённый аппаратный отпечаток: merge_into в Camoufox не
+        # перезаписывает заданные ключи сгенерированным отпечатком хоста.
+        kwargs["config"] = dict(fp_config)
+        # Закреплённый отпечаток задаётся намеренно: без этого флага Camoufox
+        # на каждый запуск пишет LeakWarning про ручные navigator/screen.
+        kwargs["i_know_what_im_doing"] = True
     if proxy:
         kwargs["proxy"] = proxy
     if browser_path:
@@ -121,6 +144,35 @@ def _is_geoip_error(exc: BaseException) -> bool:
     return any(marker in text for marker in _GEOIP_ERROR_MARKERS)
 
 
+def _proxy_secrets(proxy: Optional[Dict[str, str]]) -> List[str]:
+    return [proxy.get("password") or ""] if proxy else []
+
+
+def _scrub(text: str, proxy: Optional[Dict[str, str]]) -> str:
+    """Чистка любого текста перед консолью/логом с учётом пароля этого прокси."""
+    return utils.scrub_secrets(str(text), _proxy_secrets(proxy))
+
+
+_CONTEXT_CLOSED_MARKERS = (
+    "target page, context or browser has been closed",
+    "browser has been closed",
+    "context has been closed",
+    "page has been closed",
+    "target closed",
+)
+
+
+def _is_context_closed_error(exc: BaseException) -> bool:
+    """Похоже ли исключение ожидания на штатное закрытие окна пользователем.
+
+    Playwright при закрытом окне говорит именно про closed target/context;
+    прочие ошибки ожидания (потеря драйвера, крэш процесса) в «штатное
+    закрытие» не маскируются и получают exit_code=1 в вызывающем коде.
+    """
+    text = str(exc).lower()
+    return any(marker in text for marker in _CONTEXT_CLOSED_MARKERS)
+
+
 def run(profile_arg: str, url_override: Optional[str] = None, close_after: int = 0) -> int:
     try:
         profile_dir = _resolve_profile(profile_arg)
@@ -135,6 +187,7 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
     lock = utils.ProfileLock(profile_dir, logger)
     exit_code = 0
     exit_reason = "не запускался"
+    proxy: Optional[Dict[str, str]] = None
 
     try:
         try:
@@ -159,6 +212,29 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
             return exit_code
 
         portable.install_runtime(logger)
+
+        # Аппаратный отпечаток профиля (fingerprint.json): загружаем закреплённый
+        # либо один раз мигрируем старый профиль. Повреждённый файл — стоп с
+        # кодом 3, файл не перезаписывается (как proxy.json).
+        try:
+            fp_config = fingerprint_manager.load_or_migrate_fingerprint(
+                profile_dir,
+                fallback_os=config.get("os") or "windows",
+                fallback_window=config.get("window") or "1920x1080",
+            )
+        except fingerprint_manager.FingerprintError as exc:
+            exit_code = 3
+            exit_reason = f"ошибка отпечатка профиля: {exc}"
+            print(f"[ОШИБКА] {exc}")
+            logger.error("Остановка по отпечатку: %s", exc)
+            return exit_code
+        logger.info(
+            "Отпечаток: экран %sx%s, CPU %s ядер, GPU %s",
+            fp_config.get("screen.width"),
+            fp_config.get("screen.height"),
+            fp_config.get("navigator.hardwareConcurrency"),
+            fp_config.get("webGl:renderer", "unknown"),
+        )
 
         # Проверяем прокси ДО запуска браузера: недоступный прокси = стоп.
         # Без прокси проверяем прямое соединение (только предупреждение при сбое:
@@ -205,9 +281,32 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
         camoufox_cm = None
         context = None
         cm_entered = False
+        bridge = None
+        browser_proxy = proxy
+        if _is_socks_auth(proxy):
+            # Firefox не умеет SOCKS5 с авторизацией: локальный мост на
+            # 127.0.0.1:<динамический порт> авторизуется на внешнем прокси сам.
+            # Остановится в finally ниже при любом завершении запуска.
+            remote = urlparse(proxy["server"])
+            bridge = LocalSocks5Bridge(
+                remote.hostname or "",
+                remote.port or 0,
+                proxy.get("username") or "",
+                proxy.get("password") or "",
+            )
+            try:
+                browser_proxy = {"server": bridge.start()}
+            except Exception as exc:
+                bridge.stop()
+                bridge = None
+                exit_code = 3
+                exit_reason = f"не удалось поднять локальный SOCKS5-мост: {exc}"
+                print(f"[ОШИБКА] Не удалось поднять локальный SOCKS5-мост: {exc}")
+                logger.error("SOCKS5-мост не запустился: %s", exc)
+                return exit_code
         try:
             try:
-                camoufox_cm = Camoufox(**_launch_kwargs(profile_dir, config, proxy, browser_path, config["geoip"]))
+                camoufox_cm = Camoufox(**_launch_kwargs(profile_dir, config, browser_proxy, browser_path, config["geoip"], fp_config=fp_config))
                 context = camoufox_cm.__enter__()
                 cm_entered = True
             except Exception as exc:
@@ -227,7 +326,7 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
                     print("[ВНИМАНИЕ] Не удалось определить геолокацию по IP (нет сети?) — "
                           "запускаю без GeoIP.")
                     camoufox_cm = Camoufox(
-                        **_launch_kwargs(profile_dir, config, proxy, browser_path, False)
+                        **_launch_kwargs(profile_dir, config, browser_proxy, browser_path, False, fp_config=fp_config)
                     )
                     context = camoufox_cm.__enter__()
                     cm_entered = True
@@ -250,51 +349,72 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
 
             # Держим процесс, пока открыто хотя бы одно окно.
             exit_reason = "окно браузера закрыто пользователем"
-            deadline = time.time() + close_after if close_after else None
+            deadline = time.monotonic() + close_after if close_after else None
             while True:
                 try:
                     if not context.pages:
                         break
-                    if deadline and time.time() >= deadline:
+                    if deadline and time.monotonic() >= deadline:
                         exit_reason = f"сработало автозакрытие (--close-after {close_after} c)"
                         logger.info(exit_reason)
                         break
                     context.pages[0].wait_for_timeout(1000)
-                except Exception:
-                    # Браузер закрыли — контекст уже не отвечает.
-                    exit_reason = "контекст закрылся во время ожидания (окно закрыто)"
+                except Exception as exc:
+                    if _is_context_closed_error(exc):
+                        # Браузер закрыли — контекст уже не отвечает.
+                        exit_reason = "контекст закрылся во время ожидания (окно закрыто)"
+                    else:
+                        exit_code = 1
+                        exit_reason = (
+                            "контекст браузера завершился с ошибкой во время "
+                            f"ожидания: {_scrub(str(exc), proxy)}"
+                        )
+                        logger.error(exit_reason)
                     break
             logger.info(exit_reason)
         except utils.PortableError as exc:
             exit_code = 3
-            exit_reason = f"ошибка профиля: {exc}"
-            print(f"[ОШИБКА] {exc}")
-            logger.error("Ошибка профиля: %s", exc)
+            exit_reason = f"ошибка профиля: {_scrub(str(exc), proxy)}"
+            print(f"[ОШИБКА] {_scrub(str(exc), proxy)}")
+            logger.error("Ошибка профиля: %s", _scrub(str(exc), proxy))
         except KeyboardInterrupt:
             exit_reason = "прервано пользователем (Ctrl+C)"
             print("\nПрервано пользователем — закрываю профиль.")
             logger.info(exit_reason)
         except Exception as exc:
             exit_code = 1
-            exit_reason = f"сбой запуска браузера: {exc}"
-            print(f"[ОШИБКА] Не удалось запустить браузер: {utils.mask_text(str(exc))}")
-            logger.error("Сбой запуска: %s", utils.mask_text(str(exc)))
-            logger.error("Трассировка:", exc_info=exc)
+            exit_reason = f"сбой запуска браузера: {_scrub(str(exc), proxy)}"
+            print(f"[ОШИБКА] Не удалось запустить браузер: {_scrub(str(exc), proxy)}")
+            logger.error("Сбой запуска: %s", _scrub(str(exc), proxy))
+            logger.error(
+                "Трассировка:\n%s", utils.masked_traceback(exc, _proxy_secrets(proxy))
+            )
         finally:
             if context is not None:
                 try:
                     context.close()
                     logger.info("Контекст закрыт, куки сохранены в %s", profile_dir / utils.BROWSER_DATA_DIRNAME)
                 except Exception as exc:
-                    logger.warning("Контекст закрылся с ошибкой: %s", exc)
+                    logger.warning("Контекст закрылся с ошибкой: %s", _scrub(str(exc), proxy))
             if cm_entered and camoufox_cm is not None:
                 try:
                     camoufox_cm.__exit__(None, None, None)
                 except Exception as exc:
                     logger.warning("Контекстный менеджер закрылся с ошибкой: %s", exc)
+            if bridge is not None:
+                try:
+                    bridge.stop()
+                except Exception as exc:  # остановка моста не должна ронять завершение
+                    logger.warning("Локальный SOCKS5-мост остановился с ошибкой: %s", exc)
+                bridge = None
     finally:
         lock.release()
-        logger.info("Завершение работы профиля %s (код %s, причина: %s)", profile_dir.name, exit_code, exit_reason)
+        logger.info(
+            "Завершение работы профиля %s (код %s, причина: %s)",
+            profile_dir.name,
+            exit_code,
+            _scrub(exit_reason, proxy),
+        )
 
     return exit_code
 
@@ -318,6 +438,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Автоматически закрыть окно через N секунд (для проверок и отладки)",
     )
     args = parser.parse_args(argv)
+    if args.close_after < 0:
+        parser.error("--close-after не может быть отрицательным")
     return run(args.profile, args.url, args.close_after)
 
 

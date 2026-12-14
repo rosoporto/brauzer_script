@@ -6,7 +6,9 @@ http(s), которые launcher затем отклонял. Теперь об�
 validate_config() отсюда, а дефолты одни на всё приложение.
 
 Правила (совместимы с ранее созданными config.json):
-- version: целое 1..SUPPORTED_CONFIG_VERSION;
+- version: целое 1..SUPPORTED_CONFIG_VERSION (2 — профили, созданные с
+  fingerprint.json; 1 — старые, без него: launcher мигрирует их один раз,
+  а отсутствующий fingerprint.json у v2 считает потерей файла, не миграцией);
 - window: [ширина, высота] целыми (не bool) в диапазоне 320..7680, либо None;
 - os: "windows"/"macos"/"linux" либо None (браузер сообщает ОС хоста);
 - locale: строка или None;
@@ -23,13 +25,13 @@ from typing import Any, Dict, Mapping, Optional
 
 from engine import utils
 
-SUPPORTED_CONFIG_VERSION = 1
+SUPPORTED_CONFIG_VERSION = 2
 
 WINDOW_MIN = 320
 WINDOW_MAX = 7680
 
 DEFAULT_CONFIG: Dict[str, Any] = {
-    "version": 1,
+    "version": 2,
     "os": "windows",
     "window": [1366, 768],
     "locale": "en-US",
