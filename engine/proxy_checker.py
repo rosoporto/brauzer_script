@@ -10,6 +10,9 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
+import re
+from contextlib import closing
 import sys
 import time
 from pathlib import Path
@@ -49,14 +52,18 @@ def _requests_proxies(proxy: Optional[Dict[str, str]]) -> Optional[Dict[str, str
     return {"http": server, "https": server}
 
 
-def _describe_error(exc: Exception) -> str:
-    text = utils.mask_text(str(exc))
-    if "407" in text:
-        return (
-            "Прокси отклонил авторизацию (407 Proxy Authentication Required). "
-            "Проверьте логин/пароль в proxy.json."
-        )
-    return text
+AUTH_MESSAGE = "Прокси отклонил авторизацию (407). Проверьте реквизиты в proxy.json."
+
+
+def _auth_rejected(exc):
+    response = getattr(exc, "response", None)
+    if response is not None and response.status_code == 407:
+        return True
+    return bool(re.search(r"Tunnel connection failed:\s*407\b", str(exc), re.IGNORECASE))
+
+
+def _describe_error(exc):
+    return AUTH_MESSAGE if _auth_rejected(exc) else type(exc).__name__
 
 
 def check_proxy(
@@ -94,77 +101,83 @@ def check_proxy(
         "direct": proxy is None,
     }
 
-    session = requests.Session()
-    session.trust_env = False  # окружение хоста не должно подмешивать свои прокси
-    proxies = _requests_proxies(proxy)
+    with closing(requests.Session()) as session:
+        session.trust_env = False  # окружение хоста не должно подмешивать свои прокси
+        proxies = _requests_proxies(proxy)
 
-    try:
-        started = time.monotonic()
-        resp = session.get(IP_URL, proxies=proxies, timeout=timeout)
-        result["latency_ms"] = round((time.monotonic() - started) * 1000)
-        if resp.status_code == 407:
-            result["error"] = _describe_error(Exception("407 Proxy Authentication Required"))
-            return result
-        resp.raise_for_status()
-        result["exit_ip"] = resp.text.strip()
-    except Exception as exc:  # requests.RequestException и др.
-        result["error"] = _describe_error(exc)
-        if logger:
-            logger.warning("Проверка прокси: не получен выходной IP (%s)", result["error"])
-        return result
-
-    # Pinterest HEAD: повторы при транзиентных отказах подключения.
-    # Выходной IP выше уже доказывает, что цепочка прокси работает; единичный
-    # таймаут/отказ upstream именно к pinterest.com:443 (на практике у
-    # SOCKS-провайдеров случается) — не доказательство мёртвого прокси.
-    head = None
-    last_error: Optional[Exception] = None
-    for attempt in range(3):
         try:
-            head = session.head(
-                PINTEREST_URL,
-                proxies=proxies,
-                timeout=timeout,
-                allow_redirects=False,
-            )
-            break
-        except Exception as exc:
-            last_error = exc
-            if attempt < 2:
-                time.sleep(1 + attempt)  # 1с, затем 2с между попытками
-    if head is None:
-        detail = _describe_error(last_error) if last_error is not None else "нет ответа"
-        result["warning"] = (
-            f"Pinterest недоступен после 3 попыток ({detail}), "
-            "но выходной IP получен — прокси работает (PARTIAL, не FAIL)"
-        )
-        if logger:
-            logger.warning("Проверка прокси: %s", result["warning"])
-    else:
-        result["pinterest_status"] = head.status_code
-        if head.status_code == 407:
-            result["error"] = _describe_error(Exception("407 Proxy Authentication Required"))
+            started = time.monotonic()
+            resp = session.get(IP_URL, proxies=proxies, timeout=timeout)
+            result["latency_ms"] = round((time.monotonic() - started) * 1000)
+            if resp.status_code == 407:
+                result["error"] = AUTH_MESSAGE
+                return result
+            resp.raise_for_status()
+            result["exit_ip"] = str(ipaddress.ip_address(resp.text.strip()))
+        except Exception as exc:  # requests.RequestException и др.
+            result["error"] = _describe_error(exc)
+            if logger:
+                logger.warning("Проверка прокси: не получен выходной IP (%s)", result["error"])
             return result
-        result["pinterest_ok"] = head.status_code < 400
-        if not result["pinterest_ok"]:
+
+        # Pinterest HEAD: повторы при транзиентных отказах подключения.
+        # Выходной IP выше уже доказывает, что цепочка прокси работает; единичный
+        # таймаут/отказ upstream именно к pinterest.com:443 (на практике у
+        # SOCKS-провайдеров случается) — не доказательство мёртвого прокси.
+        head = None
+        last_error: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                head = session.head(
+                    PINTEREST_URL,
+                    proxies=proxies,
+                    timeout=timeout,
+                    allow_redirects=False,
+                )
+                break
+            except Exception as exc:
+                if _auth_rejected(exc):
+                    result["error"] = AUTH_MESSAGE
+                    return result
+                if not isinstance(exc, (requests.ConnectionError, requests.Timeout, ConnectionError, TimeoutError)):
+                    result["error"] = _describe_error(exc)
+                    return result
+                last_error = exc
+                if attempt < 2:
+                    time.sleep(1 + attempt)  # 1с, затем 2с между попытками
+        if head is None:
+            detail = _describe_error(last_error) if last_error is not None else "нет ответа"
             result["warning"] = (
-                f"Pinterest ответил HTTP {head.status_code} "
-                f"(страница недоступна/блок/рейтлимит), но сетевая цепочка работает"
+                f"Pinterest недоступен после 3 попыток ({detail}), "
+                "но выходной IP получен — прокси работает (PARTIAL, не FAIL)"
             )
             if logger:
                 logger.warning("Проверка прокси: %s", result["warning"])
+        else:
+            result["pinterest_status"] = head.status_code
+            if head.status_code == 407:
+                result["error"] = AUTH_MESSAGE
+                return result
+            result["pinterest_ok"] = head.status_code < 400
+            if not result["pinterest_ok"]:
+                result["warning"] = (
+                    f"Pinterest ответил HTTP {head.status_code} "
+                    f"(страница недоступна/блок/рейтлимит), но сетевая цепочка работает"
+                )
+                if logger:
+                    logger.warning("Проверка прокси: %s", result["warning"])
 
-    result["ok"] = True
-    if logger:
-        mode = "прямое соединение" if proxy is None else f"прокси {utils.mask_proxy(proxy)}"
-        logger.info(
-            "Проверка сети OK (%s): IP %s, %s мс, Pinterest HTTP %s",
-            mode,
-            result["exit_ip"],
-            result["latency_ms"],
-            result["pinterest_status"] if result["pinterest_status"] is not None else "нет ответа",
-        )
-    return result
+        result["ok"] = True
+        if logger:
+            mode = "прямое соединение" if proxy is None else f"прокси {utils.mask_proxy(proxy)}"
+            logger.info(
+                "Проверка сети OK (%s): IP %s, %s мс, Pinterest HTTP %s",
+                mode,
+                result["exit_ip"],
+                result["latency_ms"],
+                result["pinterest_status"] if result["pinterest_status"] is not None else "нет ответа",
+            )
+        return result
 
 
 def check_profile(profile_dir: Path, timeout: float = DEFAULT_TIMEOUT) -> Dict[str, Any]:

@@ -298,6 +298,7 @@ class FingerprintTest(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             profile = Path(tmp) / "acc_fp"
             profile.mkdir()
+            utils.atomic_write_json(profile / "config.json", {"version": 1})
             fake_cfg = {
                 "navigator.userAgent": "UA",
                 "navigator.platform": "Win32",

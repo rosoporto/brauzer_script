@@ -10,6 +10,7 @@ import argparse
 import os
 import shutil
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -121,6 +122,11 @@ def create_profile(
     make_fingerprint: bool = True,
 ) -> Path:
     """Создаёт профиль. Возвращает путь к папке профиля."""
+    with utils.project_lease(utils.PROFILES_DIR.parent):
+        return _create_profile(name, proxy_raw, config_overrides, log, make_fingerprint)
+
+
+def _create_profile(name, proxy_raw, config_overrides, log, make_fingerprint):
     messages: List[str] = log if log is not None else []
 
     profile_name = utils.validate_profile_name(name)
@@ -144,9 +150,8 @@ def create_profile(
     # временный каталог удаляется — незавершённого профиля не остаётся,
     # и создание можно повторить с тем же именем без ручной уборки.
     utils.PROFILES_DIR.mkdir(parents=True, exist_ok=True)
-    tmp_dir = utils.PROFILES_DIR / f".tmp-{profile_name}-{os.getpid()}"
-    if tmp_dir.exists():
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+    # A sibling of profiles/ stays invisible to status, checker and backup.
+    tmp_dir = Path(tempfile.mkdtemp(prefix=".profile-build-", dir=utils.PROFILES_DIR.parent))
     try:
         (tmp_dir / utils.BROWSER_DATA_DIRNAME).mkdir(parents=True)
 
@@ -178,7 +183,7 @@ def create_profile(
             make_todo_text(profile_name, proxy_raw), encoding="utf-8", newline="\n"
         )
 
-        os.replace(tmp_dir, profile_dir)
+        tmp_dir.rename(profile_dir)
     except BaseException:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
@@ -272,7 +277,7 @@ def _interactive() -> int:
     return 0
 
 
-def _regenerate_fingerprint(profile_arg: str) -> int:
+def _regenerate_fingerprint(profile_arg: str, *, migrate: bool = False) -> int:
     """--regenerate-fp: перегенерировать fingerprint.json существующего профиля.
 
     Профиль можно задать путём или именем из profiles/. Существующий (даже
@@ -285,7 +290,20 @@ def _regenerate_fingerprint(profile_arg: str) -> int:
         print(f"[ОШИБКА] Профиль не найден: {profile_arg}")
         return 2
     config_path = profile_dir / utils.CONFIG_FILENAME
+    if migrate:
+        from engine import fingerprint_manager, portable
+        try:
+            portable.install_runtime()
+            fingerprint_manager.load_or_migrate_fingerprint(profile_dir)
+        except (utils.PortableError, OSError) as exc:
+            print(f"[ОШИБКА] {exc}")
+            return 1
+        print("Миграция завершена.")
+        return 0
+    lock = utils.ProfileLock(profile_dir)
     try:
+        lock.acquire()
+        utils.check_browser_lock(profile_dir)
         data = utils.read_json_file(config_path, what="Конфигурация профиля") if config_path.exists() else {}
         config = app_config.validate_config(data)
         fp_config = _generate_profile_fingerprint(profile_dir, config)
@@ -295,6 +313,8 @@ def _regenerate_fingerprint(profile_arg: str) -> int:
     except Exception as exc:  # генерация fpgen/camoufox — показываем как ошибку команды
         print(f"[ОШИБКА] Не удалось перегенерировать отпечаток: {exc}")
         return 1
+    finally:
+        lock.release()
     print(f"Отпечаток перегенерирован: {profile_dir / utils.FINGERPRINT_FILENAME}")
     print(
         f"OS={config.get('os')}, окно={config.get('window')}, "
@@ -314,7 +334,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--headless", action="store_true", help="Запускать без окна")
     parser.add_argument("--no-geoip", action="store_true", help="Не подстраивать локаль/таймзону по IP")
     parser.add_argument("--yes", action="store_true", help="Без подтверждения и предупреждений")
-    parser.add_argument(
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--migrate-fp", metavar="ПРОФИЛЬ", help="Явно мигрировать старый профиль версии 1")
+    actions.add_argument(
         "--regenerate-fp",
         metavar="ПРОФИЛЬ",
         help="Перегенерировать fingerprint.json существующего профиля "
@@ -322,6 +344,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    if args.migrate_fp is not None:
+        return _regenerate_fingerprint(args.migrate_fp, migrate=True)
     if args.regenerate_fp is not None:
         return _regenerate_fingerprint(args.regenerate_fp)
 

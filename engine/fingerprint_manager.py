@@ -4,8 +4,7 @@
 под железо хоста (GPU/CPU/шрифты/экран), и Pinterest видит смену оборудования
 внутри одного профиля.
 
-Решение: при создании профиля (или один раз при миграции старого профиля в
-launcher) генерируется полный config для Camoufox под целевую ОС и размер окна
+Решение: при создании профиля (или один раз при явной миграции старого профиля) генерируется полный config для Camoufox под целевую ОС и размер окна
 из config.json и атомарно сохраняется в profiles/<имя>/fingerprint.json.
 При каждом запуске launcher передаёт его в Camoufox(config=...): merge_into
 внутри Camoufox не перезаписывает заданные пользователем ключи, а заданные
@@ -38,6 +37,7 @@ import random
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple, Union
 
+from engine import config as app_config
 from engine import utils
 
 logger = logging.getLogger("camoufox_portable.fingerprint")
@@ -291,30 +291,17 @@ def _validate_camoufox_config(cfg: Any, path: Path) -> Dict[str, Any]:
 def _validate_payload(data: Any, path: Path) -> Dict[str, Any]:
     if not isinstance(data, dict):
         raise _structure_error(path, "ожидался JSON-объект.")
-    is_flat = "camoufox_config" not in data and any(
+    is_flat = "camoufox_config" not in data and "schema_version" not in data and any(
         str(k).startswith(("navigator.", "screen.", "webGl", "window.")) for k in data
     )
     if not is_flat:
         schema = data.get("schema_version")
-        if schema is not None and schema != FINGERPRINT_SCHEMA_VERSION:
+        if type(schema) is not int or schema != FINGERPRINT_SCHEMA_VERSION:
             raise _structure_error(
-                path, f"неподдерживаемая версия схемы fingerprint.json: {schema!r}."
+                path, "неподдерживаемая версия схемы fingerprint.json."
             )
     cfg = data if is_flat else data.get("camoufox_config")
     return _validate_camoufox_config(cfg, path)
-
-
-def _profile_config_version(profile_dir: Path) -> Optional[int]:
-    """Версия config.json профиля как есть на диске (None — нет файла/поля/битый JSON)."""
-    config_path = Path(profile_dir) / utils.CONFIG_FILENAME
-    if not config_path.exists():
-        return None
-    try:
-        data = json.loads(config_path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    version = data.get("version") if isinstance(data, dict) else None
-    return version if isinstance(version, int) and not isinstance(version, bool) else None
 
 
 def load_profile_fingerprint(profile_dir: Path) -> Dict[str, Any]:
@@ -325,10 +312,10 @@ def load_profile_fingerprint(profile_dir: Path) -> Dict[str, Any]:
     """
     path = Path(profile_dir) / FINGERPRINT_FILENAME
     if not path.exists():
-        raise FingerprintError(f"Файл отпечатка не найден: {path}")
+        raise FingerprintError(f"Файл отпечатка не найден: {path}. Восстановите его из архива. Для старого профиля версии 1 доступна явная миграция --migrate-fp.")
     try:
         raw_text = path.read_text(encoding="utf-8-sig")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise FingerprintError(f"Не удалось прочитать {path}: {exc}") from exc
     if not raw_text.strip():
         raise FingerprintError(f"Файл отпечатка пуст: {path}. Файл не перезаписан.")
@@ -349,38 +336,27 @@ def load_or_migrate_fingerprint(
     fallback_os: str = "windows",
     fallback_window: WindowSize = "1920x1080",
 ) -> Dict[str, Any]:
-    """Возвращает сохранённый camoufox_config профиля.
-
-    Старый профиль (v2.0, без fingerprint.json): один раз генерирует отпечаток
-    по config.json (fallback_os/fallback_window), атомарно сохраняет и далее
-    всегда использует его. Профиль с config версии >= 2 без fingerprint.json
-    — это потерянный файл, а не миграция: FingerprintError без автогенерации
-    (восстановление — --regenerate-fp осознанно). Повреждённый файл:
-    FingerprintError без перезаписи.
-    """
+    """Явная миграция старого профиля. Файл отпечатка публикуется до версии."""
     profile_dir = Path(profile_dir)
-    if not (profile_dir / FINGERPRINT_FILENAME).exists():
-        version = _profile_config_version(profile_dir)
-        if version is not None and version >= 2:
-            fp_path = profile_dir / FINGERPRINT_FILENAME
-            raise FingerprintError(
-                f"Файл отпечатка не найден: {fp_path}. У профиля с config "
-                f"версии {version} fingerprint.json создаётся сразу при создании "
-                "профиля, значит файл потерян (синхронизация/восстановление?). "
-                "Автоматическая генерация не выполняется: восстановите файл "
-                "из бэкапа или перегенерируйте осознанно: "
-                "create_profile.py --regenerate-fp <профиль>."
+    config_path = profile_dir / utils.CONFIG_FILENAME
+    if not config_path.is_file():
+        raise FingerprintError("Для миграции требуется config.json с явной версией.")
+    lock = utils.ProfileLock(profile_dir)
+    lock.acquire()
+    try:
+        utils.check_browser_lock(profile_dir)
+        data = utils.read_json_file(config_path, what="Конфигурация профиля")
+        config = app_config.validate_config(data)
+        if data.get("version") != 1:
+            return load_profile_fingerprint(profile_dir)
+        if not (profile_dir / FINGERPRINT_FILENAME).exists():
+            save_profile_fingerprint(
+                profile_dir=profile_dir,
+                target_os=config.get("os") or fallback_os,
+                window_size=config.get("window") or fallback_window,
             )
-        logger.warning(
-            "fingerprint.json в %s не найден — однократная миграция отпечатка "
-            "(OS=%s, окно=%s)",
-            profile_dir.name,
-            fallback_os,
-            fallback_window,
-        )
-        return save_profile_fingerprint(
-            profile_dir=profile_dir,
-            target_os=fallback_os,
-            window_size=fallback_window,
-        )
-    return load_profile_fingerprint(profile_dir)
+        fingerprint = load_profile_fingerprint(profile_dir)
+        utils.atomic_write_json(config_path, {**data, "version": 2})
+        return fingerprint
+    finally:
+        lock.release()

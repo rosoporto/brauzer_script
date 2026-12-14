@@ -1,5 +1,6 @@
 """Регрессионные тесты backup (ревью 2.1/2.2): частичность не маскируется под успех."""
 
+import json
 import logging
 import sqlite3
 import sys
@@ -12,14 +13,16 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from engine import backup, utils  # noqa: E402
+from tests.test_v22_stability import valid_fp_cfg
 
 
 def make_profile(root: Path) -> Path:
     profile = root / "acc_test"
     data = profile / "browser_data"
     data.mkdir(parents=True)
-    (profile / "proxy.json").write_text('{"server": ""}', encoding="utf-8")
+    (profile / "proxy.json").write_text('{"raw": ""}', encoding="utf-8")
     (profile / "config.json").write_text('{"version": 1}', encoding="utf-8")
+    (profile / "fingerprint.json").write_text(json.dumps({"schema_version": 1, "camoufox_config": valid_fp_cfg()}), encoding="utf-8")
     (profile / "todo.md").write_text("# todo\n", encoding="utf-8")
     (data / "prefs.js").write_text("// prefs\n", encoding="utf-8")
     conn = sqlite3.connect(str(data / "cookies.sqlite"))

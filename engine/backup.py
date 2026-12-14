@@ -33,15 +33,21 @@
 from __future__ import annotations
 
 import argparse
+import errno
+import stat
 import json
+import os
+import time
+from contextlib import closing
 import shutil
 import sqlite3
 import sys
 import tempfile
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import List, Optional
 
 if __package__ in (None, ""):
@@ -87,22 +93,28 @@ class BackupResult:
 
 def _sqlite_backup_to_temp(source: Path) -> Path:
     """Консистентная копия БД через sqlite3 backup API (работает и при открытом браузере)."""
+    wal = source.with_name(source.name + "-wal")
+    required = source.stat().st_size + (wal.stat().st_size if wal.exists() else 0)
+    if shutil.disk_usage(tempfile.gettempdir()).free < required:
+        raise OSError(errno.ENOSPC, "Недостаточно места во временном каталоге")
     fd, tmp_name = tempfile.mkstemp(prefix="cookies-backup-", suffix=".sqlite")
-    import os
-
     os.close(fd)
     tmp = Path(tmp_name)
-    # mode=ro: не мешаем живому процессу; backup API видит данные из WAL.
-    src = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
+    deadline = time.monotonic() + 30
+
+    def check_deadline(status, remaining, total):
+        if remaining and time.monotonic() > deadline:
+            raise sqlite3.OperationalError("Истёк срок получения снимка cookies.sqlite")
+        if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) and time.monotonic() > deadline:
+            raise sqlite3.OperationalError("База cookies.sqlite занята")
+
     try:
-        dst = sqlite3.connect(str(tmp))
-        try:
-            with dst:
-                src.backup(dst)
-        finally:
-            dst.close()
-    finally:
-        src.close()
+        uri = source.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as src, closing(sqlite3.connect(tmp)) as dst:
+            src.backup(dst, pages=256, progress=check_deadline)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return tmp
 
 
@@ -119,6 +131,8 @@ def _add_file(
     try:
         zf.write(source, arcname)
     except OSError as exc:
+        if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+            raise
         stats.missed.append(f"{arcname} ({exc})")
         stats.record(arcname, "missed", str(exc))
         if logger:
@@ -133,40 +147,26 @@ def _add_file(
     return True
 
 
-def _profile_maybe_open(profile_dir: Path) -> bool:
-    """Best-effort проверка: удерживает ли кто-то OS-блокировку профиля.
-
-    Пробуем захватить и сразу отпустить ProfileLock. Если не вышло —
-    профиль, скорее всего, открыт (launcher работает): посекундный снимок
-    файлов будет помечен degraded.
-    """
-    lock = utils.ProfileLock(profile_dir)
-    try:
-        lock.acquire()
-    except utils.ProfileBusy:
-        return True
-    lock.release()
-    return False
-
-
 def _add_profile(zf: zipfile.ZipFile, profile_dir: Path, stats: BackupStats, logger) -> None:
     prefix = f"profiles/{profile_dir.name}"
+    lock = utils.ProfileLock(profile_dir)
+    try:
+        try:
+            lock.acquire()
+            utils.check_browser_lock(profile_dir, logger)
+        except utils.ProfileBusy:
+            note = "Профиль занят, согласованность файлов не подтверждена"
+            stats.degraded.append(f"{prefix} ({note})")
+            stats.record(prefix, "degraded", note)
+        _copy_profile_files(zf, profile_dir, stats, logger, prefix)
+    finally:
+        lock.release()
+
+
+def _copy_profile_files(zf, profile_dir, stats, logger, prefix):
     for name in PROFILE_FILES:
-        path = profile_dir / name
-        if path.exists():
-            _add_file(zf, path, f"{prefix}/{name}", stats, logger)
-
+        _add_file(zf, profile_dir / name, f"{prefix}/{name}", stats, logger)
     data = profile_dir / utils.BROWSER_DATA_DIRNAME
-    if not data.is_dir():
-        return
-
-    if _profile_maybe_open(profile_dir):
-        note = "профиль был открыт во время бэкапа: согласованность между файлами не гарантируется"
-        stats.degraded.append(f"{prefix} ({note})")
-        stats.record(prefix, "degraded", note)
-        if logger:
-            logger.warning("%s: %s", profile_dir.name, note)
-
     # cookies.sqlite — через backup API, чтобы архив не бился при открытом браузере.
     cookies = data / COOKIES_NAME
     if cookies.exists():
@@ -178,20 +178,21 @@ def _add_profile(zf: zipfile.ZipFile, profile_dir: Path, stats: BackupStats, log
             if logger:
                 logger.info("%s: cookies.sqlite скопирован через sqlite backup API", profile_dir.name)
         except (OSError, sqlite3.Error) as exc:
+            if getattr(exc, "errno", None) == errno.ENOSPC or getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL:
+                raise OSError(errno.ENOSPC, "Недостаточно места для снимка") from exc
             if logger:
                 logger.warning("%s: sqlite backup не удался (%s), копирую как файл", profile_dir.name, exc)
             _add_file(
                 zf, cookies, arcname, stats, logger,
                 degraded_reason=f"сырая копия вместо sqlite backup API ({exc})",
             )
+            for suffix in ("-wal", "-shm"):
+                side = data / (COOKIES_NAME + suffix)
+                if side.exists():
+                    _add_file(zf, side, f"{prefix}/browser_data/{side.name}", stats, logger)
         finally:
             if tmp is not None:
                 tmp.unlink(missing_ok=True)
-    for suffix in ("-wal", "-shm"):
-        side = data / (COOKIES_NAME + suffix)
-        if side.exists():
-            _add_file(zf, side, f"{prefix}/browser_data/{side.name}", stats, logger)
-
     for name in BROWSER_FILES:
         path = data / name
         if path.exists():
@@ -205,13 +206,13 @@ def _add_profile(zf: zipfile.ZipFile, profile_dir: Path, stats: BackupStats, log
 
 
 def _estimate_backup_bytes(profile_dirs: List[Path]) -> int:
-    """Верхняя оценка размера архива по исходным файлам (ZIP сожмёт, запас не вредит)."""
-    total = 0
+    """Предварительная оценка с запасом под заголовки ZIP и опись."""
+    total = 4096
     for profile_dir in profile_dirs:
         for name in PROFILE_FILES:
             path = profile_dir / name
             if path.exists():
-                total += path.stat().st_size
+                total += path.stat().st_size + 512 + len(str(path).encode()) * 4
         data = profile_dir / utils.BROWSER_DATA_DIRNAME
         if not data.is_dir():
             continue
@@ -219,95 +220,124 @@ def _estimate_backup_bytes(profile_dirs: List[Path]) -> int:
         candidates += [data / name for name in BROWSER_FILES]
         for path in candidates:
             if path.exists():
-                total += path.stat().st_size
+                total += path.stat().st_size + 512 + len(str(path).encode()) * 4
         storage = data / STORAGE_SUBDIR
         if storage.is_dir():
-            total += sum(p.stat().st_size for p in storage.rglob("*") if p.is_file())
+            total += sum(p.stat().st_size + 512 + len(str(p).encode()) * 4 for p in storage.rglob("*") if p.is_file())
     return total
 
 
+def _validate_member_names(names):
+    """Validate the file namespace before reading members on a Windows restore."""
+    files = set()
+    directories = {}
+    for name in names:
+        parts = name.split("/")
+        for part in parts:
+            if (not part or part[-1] in ". " or any(ord(c) < 32 or c in '\\:*?"<>|' for c in part)
+                    or Path(part).is_absolute() or PureWindowsPath(part).is_reserved()):
+                raise ValueError("имя записи ZIP несовместимо с Windows")
+        key = name.casefold()
+        if key in files:
+            raise ValueError("повторяющееся имя записи ZIP")
+        files.add(key)
+        for end in range(1, len(parts)):
+            prefix = "/".join(parts[:end])
+            if directories.setdefault(prefix.casefold(), prefix) != prefix:
+                raise ValueError("конфликт регистра в пути ZIP")
+    if files.intersection(directories):
+        raise ValueError("файл ZIP также указан как каталог")
+
+
+def _validate_manifest(manifest, members):
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest.json должен содержать объект")
+    profiles = manifest.get("profiles")
+    if not isinstance(profiles, list) or not profiles:
+        raise ValueError("пустой или неверный список профилей")
+    for name in profiles:
+        utils.validate_profile_name(name)
+    if len(set(p.casefold() for p in profiles)) != len(profiles):
+        raise ValueError("профиль указан несколько раз")
+    if manifest.get("missed") != [] or manifest.get("degraded") != []:
+        raise ValueError("полнота архива не подтверждена: пропуски, деградация или неполная опись")
+    entries = manifest.get("files")
+    if not isinstance(entries, list) or type(manifest.get("added")) is not int:
+        raise ValueError("неверная опись файлов")
+    if len(entries) != manifest["added"] or len(entries) != len(members):
+        missing = {e["path"] for e in entries if isinstance(e, dict) and isinstance(e.get("path"), str)} - members
+        raise ValueError("размер описи расходится с ZIP; отсутствуют: " + ", ".join(sorted(missing)))
+    listed = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("status") != "ok" or not isinstance(entry.get("path"), str):
+            raise ValueError("неполная запись в описи")
+        listed.add(entry["path"])
+    if listed != members:
+        raise ValueError("содержимое ZIP расходится с описью")
+    for member in members:
+        parts = member.split("/")
+        if len(parts) < 3 or parts[0] != "profiles" or parts[1] not in profiles:
+            raise ValueError("внепрофильный файл в описи")
+        relative = "/".join(parts[2:])
+        if (relative not in PROFILE_FILES and relative not in {f"browser_data/{n}" for n in (*BROWSER_FILES, COOKIES_NAME)}
+                and not relative.startswith("browser_data/storage/default/")):
+            raise ValueError("непредусмотренный файл профиля")
+    return profiles
+
+
+def _validate_profile_data(zf, profile_name, members):
+    from engine import config, fingerprint_manager
+
+    prefix = f"profiles/{profile_name}/"
+    for name in PROFILE_FILES:
+        if prefix + name not in members:
+            raise ValueError(f"отсутствует {name}")
+    for name, validate in (("config.json", config.validate_config), ("proxy.json", utils.parse_proxy_payload)):
+        obj = json.loads(zf.read(prefix + name).decode("utf-8-sig"))
+        if not isinstance(obj, dict):
+            raise ValueError(f"{name}: требуется объект")
+        validate(obj)
+    obj = json.loads(zf.read(prefix + "fingerprint.json").decode("utf-8-sig"))
+    fingerprint_manager._validate_payload(obj, Path(prefix + "fingerprint.json"))
+    cookies = prefix + "browser_data/" + COOKIES_NAME
+    if cookies in members:
+        with tempfile.TemporaryDirectory(prefix="verify-cookies-") as directory:
+            tmp = Path(directory) / COOKIES_NAME
+            with zf.open(cookies) as source, tmp.open("wb") as target:
+                shutil.copyfileobj(source, target)
+            with closing(sqlite3.connect(tmp.as_uri() + "?mode=ro", uri=True)) as conn:
+                if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                    raise ValueError("ошибка целостности cookies.sqlite")
+                if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='moz_cookies'").fetchone():
+                    raise ValueError("в cookies.sqlite отсутствует таблица moz_cookies")
+
+
 def verify_backup(archive_path: Path) -> dict:
-    """Read-only проверка, что из архива реально можно восстановиться.
-
-    Проверяет: целостность ZIP (testzip), наличие и парсинг manifest.json,
-    соответствие manifest-записей фактическому содержимому, обязательные
-    файлы каждого профиля из manifest (proxy/config/fingerprint/todo),
-    валидность JSON критичных файлов (для fingerprint — та же строгая
-    валидация, что при запуске) и integrity_check cookies.sqlite.
-    Ничего не пишет и не распаковывает в профили. Возвращает
-    {"ok", "problems", "profiles", "files"}.
-    """
-    problems: List[str] = []
-    archive_path = Path(archive_path)
+    """Проверить опись, критичные файлы и самостоятельную базу SQLite."""
+    result = {"ok": False, "problems": [], "profiles": [], "files": 0}
     try:
-        zf = zipfile.ZipFile(archive_path, "r")
-    except (OSError, zipfile.BadZipFile) as exc:
-        return {"ok": False, "problems": [f"архив не открывается: {exc}"], "profiles": [], "files": 0}
-    with zf:
-        bad = zf.testzip()
-        if bad is not None:
-            problems.append(f"битая запись ZIP: {bad}")
-        names = zf.namelist()
-        name_set = set(names)
-        manifest = None
-        if "manifest.json" not in name_set:
-            problems.append("отсутствует manifest.json")
-        else:
-            try:
-                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-            except (ValueError, UnicodeDecodeError) as exc:
-                problems.append(f"manifest.json не парсится: {exc}")
-        profiles: List[str] = []
-        if isinstance(manifest, dict):
-            profiles = [str(p) for p in manifest.get("profiles", [])]
-            for entry in manifest.get("files", []):
-                entry_path = entry.get("path") if isinstance(entry, dict) else None
-                if entry_path and entry_path not in name_set:
-                    problems.append(f"manifest обещает файл, которого нет в архиве: {entry_path}")
-        if not profiles:
-            profiles = sorted({n.split("/")[1] for n in names if n.startswith("profiles/") and len(n.split("/")) > 2})
-        for profile_name in profiles:
-            prefix = f"profiles/{profile_name}"
-            for required in PROFILE_FILES:
-                if f"{prefix}/{required}" not in name_set:
-                    problems.append(f"профиль {profile_name}: отсутствует {required}")
-            for json_name in ("proxy.json", "config.json", "fingerprint.json"):
-                arc = f"{prefix}/{json_name}"
-                if arc not in name_set:
-                    continue
-                try:
-                    parsed = json.loads(zf.read(arc).decode("utf-8"))
-                except (ValueError, UnicodeDecodeError) as exc:
-                    problems.append(f"{arc}: невалидный JSON ({exc})")
-                    continue
-                if json_name == "fingerprint.json":
-                    from engine import fingerprint_manager
-
-                    try:
-                        fingerprint_manager._validate_payload(parsed, Path(arc))
-                    except fingerprint_manager.FingerprintError as exc:
-                        problems.append(f"{arc}: {exc}")
-            cookies_arc = f"{prefix}/browser_data/{COOKIES_NAME}"
-            if cookies_arc in name_set:
-                tmp = None
-                try:
-                    fd, tmp_name = tempfile.mkstemp(prefix="verify-cookies-", suffix=".sqlite")
-                    tmp = Path(tmp_name)
-                    with open(fd, "wb") as fh:
-                        fh.write(zf.read(cookies_arc))
-                    conn = sqlite3.connect(f"file:{tmp}?mode=ro", uri=True)
-                    try:
-                        row = conn.execute("PRAGMA integrity_check").fetchone()
-                    finally:
-                        conn.close()
-                    if not row or row[0] != "ok":
-                        problems.append(f"{cookies_arc}: integrity_check вернул {row!r}")
-                except (OSError, sqlite3.Error) as exc:
-                    problems.append(f"{cookies_arc}: проверка sqlite не пройдена ({exc})")
-                finally:
-                    if tmp is not None:
-                        tmp.unlink(missing_ok=True)
-    return {"ok": not problems, "problems": problems, "profiles": profiles, "files": len(names)}
+        with zipfile.ZipFile(archive_path) as zf:
+            names = zf.namelist()
+            result["files"] = len(names)
+            if any(info.orig_filename != info.filename or stat.S_ISLNK(info.external_attr >> 16) for info in zf.infolist()):
+                raise ValueError("Неоднозначная запись ZIP или символическая ссылка")
+            _validate_member_names(names)
+            if "manifest.json" not in names:
+                raise ValueError("отсутствует manifest.json")
+            if zf.testzip() is not None:
+                raise ValueError("ошибка CRC в архиве")
+            manifest = json.loads(zf.read("manifest.json").decode("utf-8-sig"))
+            members = set(names) - {"manifest.json"}
+            profiles = _validate_manifest(manifest, members)
+            result["profiles"] = profiles
+            for profile in profiles:
+                _validate_profile_data(zf, profile, members)
+    except (OSError, ValueError, RuntimeError, EOFError, sqlite3.Error, utils.PortableError,
+            zipfile.BadZipFile, zlib.error) as exc:
+        result["problems"].append(str(exc))
+    else:
+        result["ok"] = True
+    return result
 
 
 def create_backup(
@@ -317,6 +347,11 @@ def create_backup(
     when: Optional[datetime] = None,
 ) -> BackupResult:
     """Создаёт архив и возвращает BackupResult. Поднимает OSError при проблемах с записью/integrity."""
+    with utils.project_lease(BACKUPS_DIR.parent):
+        return _create_backup(profile_dirs, logger, when)
+
+
+def _create_backup(profile_dirs, logger, when):
     BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
     # Место на диске проверяем ДО создания архива: partial-запись при
     # переполнении хуже честного отказа с понятной причиной.
@@ -331,31 +366,52 @@ def create_backup(
             f"(оценка по исходным файлам), свободно {free / 1e6:.1f} МБ. Архив не создан."
         )
     stamp = (when or datetime.now()).strftime("%Y-%m-%d_%H-%M")
-    archive = BACKUPS_DIR / f"backup_{stamp}.zip"
-    suffix = 2
-    while archive.exists():
-        archive = BACKUPS_DIR / f"backup_{stamp}_{suffix}.zip"
-        suffix += 1
-
+    fd, temp_name = tempfile.mkstemp(prefix=".backup-", suffix=".tmp", dir=BACKUPS_DIR)
+    os.close(fd)
+    tmp = Path(temp_name)
     stats = BackupStats()
-    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for profile_dir in profile_dirs:
-            _add_profile(zf, profile_dir, stats, logger)
-        manifest = {
-            "created_at": (when or datetime.now()).isoformat(timespec="seconds"),
-            "profiles": [p.name for p in profile_dirs],
-            "added": stats.added,
-            "missed": stats.missed,
-            "degraded": stats.degraded,
-            "files": stats.entries,
-        }
-        zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
-
-    # Integrity: архив обязан открываться и не содержать битых записей.
-    with zipfile.ZipFile(archive, "r") as zf:
-        bad = zf.testzip()
-    if bad is not None:
-        raise OSError(f"Проверка целостности архива провалилась на файле: {bad}")
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for profile_dir in profile_dirs:
+                _add_profile(zf, profile_dir, stats, logger)
+        with zipfile.ZipFile(tmp) as zf:
+            profiles = [p.name for p in profile_dirs]
+            members = set(zf.namelist())
+            for profile in profiles:
+                try:
+                    _validate_profile_data(zf, profile, members)
+                except (ValueError, sqlite3.Error, utils.PortableError) as exc:
+                    stats.degraded.append(f"{profile}: {exc}")
+        with zipfile.ZipFile(tmp, "a", zipfile.ZIP_DEFLATED) as zf:
+            manifest = {
+                "created_at": (when or datetime.now()).isoformat(timespec="seconds"),
+                "profiles": profiles, "added": stats.added,
+                "missed": stats.missed, "degraded": stats.degraded, "files": stats.entries,
+            }
+            zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+        if stats.partial:
+            with zipfile.ZipFile(tmp) as partial:
+                if partial.testzip() is not None:
+                    raise OSError("Ошибка целостности частичной копии")
+        else:
+            check = verify_backup(tmp)
+            if not check["ok"]:
+                raise OSError("Архив не прошёл проверку: " + ", ".join(check["problems"]))
+        label = "_partial" if stats.partial else ""
+        number = 1
+        while True:
+            suffix = "" if number == 1 else f"_{number}"
+            archive = BACKUPS_DIR / f"backup_{stamp}{label}{suffix}.zip"
+            try:
+                if os.name == "nt":
+                    tmp.rename(archive)  # Windows rejects an existing destination.
+                else:
+                    os.link(tmp, archive)
+                break
+            except FileExistsError:
+                number += 1
+    finally:
+        tmp.unlink(missing_ok=True)
 
     if logger:
         logger.info("Архив создан: %s (%s файлов, пропущено %s, деградировано %s)",
@@ -424,7 +480,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     try:
         result = create_backup(profiles, logger=logger)
-    except OSError as exc:
+    except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
         print(f"[ОШИБКА] Не удалось создать архив: {exc}")
         logger.error("Бэкап не создан: %s", exc)
         return EXIT_CREATE_FAILED

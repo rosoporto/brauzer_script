@@ -21,6 +21,7 @@ GeoIP применяется при каждом запуске.
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
 from typing import Any, Dict, Mapping, Optional
 
 from engine import utils
@@ -67,7 +68,7 @@ def validate_config(data: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
 
     version = config.get("version")
     if isinstance(version, bool) or not isinstance(version, int) or not (1 <= version <= SUPPORTED_CONFIG_VERSION):
-        _fail("version", f"неподдерживаемая версия {version!r} (поддерживается 1..{SUPPORTED_CONFIG_VERSION})")
+        _fail("version", f"имеет неподдерживаемую версию (поддерживается 1..{SUPPORTED_CONFIG_VERSION})")
 
     window = config.get("window")
     if window is not None:
@@ -94,5 +95,12 @@ def validate_config(data: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     start_url = config.get("start_url")
     if not isinstance(start_url, str) or not start_url.startswith(("http://", "https://")):
         _fail("start_url", "должно начинаться с http:// или https://")
+
+    try:
+        parsed = urlsplit(start_url)
+        if not parsed.hostname or any(ch.isspace() for ch in parsed.netloc) or parsed.port == 0:
+            raise ValueError
+    except ValueError:
+        _fail("start_url", "должно содержать корректный адрес и порт")
 
     return config

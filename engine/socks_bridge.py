@@ -21,6 +21,8 @@ import struct
 import threading
 from typing import Optional
 
+HANDSHAKE_TIMEOUT = 20.0
+
 logger = logging.getLogger("camoufox_portable.socks_bridge")
 
 
@@ -40,7 +42,7 @@ class LocalSocks5Bridge:
         self.remote_port = int(remote_port)
         self.username = username
         self.password = password
-        self.local_host = local_host
+        self.local_host = "127.0.0.1" if local_host == "localhost" else local_host
 
         u = username.encode("utf-8")
         p = password.encode("utf-8")
@@ -193,104 +195,105 @@ class LocalSocks5Bridge:
         remote_reader: Optional[asyncio.StreamReader] = None
         remote_writer: Optional[asyncio.StreamWriter] = None
         try:
-            # 1. Рукопожатие с браузером: требуем метод «без авторизации» (0x00).
-            header = await asyncio.wait_for(local_reader.readexactly(2), timeout=15)
-            ver, nmethods = header[0], header[1]
-            if ver != 0x05:
-                return
-            methods = await local_reader.readexactly(nmethods)
-            if 0x00 not in methods:
-                local_writer.write(b"\x05\xff")
+            async with asyncio.timeout(HANDSHAKE_TIMEOUT):
+                # 1. Рукопожатие с браузером: требуем метод «без авторизации» (0x00).
+                header = await asyncio.wait_for(local_reader.readexactly(2), timeout=15)
+                ver, nmethods = header[0], header[1]
+                if ver != 0x05:
+                    return
+                methods = await local_reader.readexactly(nmethods)
+                if 0x00 not in methods:
+                    local_writer.write(b"\x05\xff")
+                    await local_writer.drain()
+                    return
+                local_writer.write(b"\x05\x00")
                 await local_writer.drain()
-                return
-            local_writer.write(b"\x05\x00")
-            await local_writer.drain()
 
-            # 2. Запрос CONNECT от браузера (VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT).
-            req_head = await asyncio.wait_for(local_reader.readexactly(4), timeout=15)
-            ver, cmd, _rsv, atyp = req_head
-            failure_reply = b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00"
-            if ver != 0x05 or cmd != 0x01:  # только TCP CONNECT
-                local_writer.write(failure_reply)
-                await local_writer.drain()
-                return
+                # 2. Запрос CONNECT от браузера (VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT).
+                req_head = await asyncio.wait_for(local_reader.readexactly(4), timeout=15)
+                ver, cmd, rsv, atyp = req_head
+                failure_reply = b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00"
+                if ver != 0x05 or cmd != 0x01 or rsv != 0:  # только TCP CONNECT
+                    local_writer.write(failure_reply)
+                    await local_writer.drain()
+                    return
 
-            raw_target = bytearray([atyp])
-            if atyp == 0x01:  # IPv4
-                raw_target.extend(await local_reader.readexactly(4))
-            elif atyp == 0x03:  # Domain Name — резолвит внешний прокси
-                len_b = await local_reader.readexactly(1)
-                raw_target.extend(len_b)
-                raw_target.extend(await local_reader.readexactly(len_b[0]))
-            elif atyp == 0x04:  # IPv6
-                raw_target.extend(await local_reader.readexactly(16))
-            else:
-                local_writer.write(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
-                await local_writer.drain()
-                return
-            raw_target.extend(await local_reader.readexactly(2))  # порт
+                raw_target = bytearray([atyp])
+                if atyp == 0x01:  # IPv4
+                    raw_target.extend(await local_reader.readexactly(4))
+                elif atyp == 0x03:  # Domain Name — резолвит внешний прокси
+                    len_b = await local_reader.readexactly(1)
+                    raw_target.extend(len_b)
+                    raw_target.extend(await local_reader.readexactly(len_b[0]))
+                elif atyp == 0x04:  # IPv6
+                    raw_target.extend(await local_reader.readexactly(16))
+                else:
+                    local_writer.write(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+                    await local_writer.drain()
+                    return
+                raw_target.extend(await local_reader.readexactly(2))  # порт
 
-            # 3. Соединение с внешним SOCKS5-прокси.
-            remote_reader, remote_writer = await asyncio.wait_for(
-                asyncio.open_connection(self.remote_host, self.remote_port), timeout=10.0
-            )
-            remote_writer.write(b"\x05\x01\x02")  # предлагаем Username/Password
-            await remote_writer.drain()
-            srv_choice = await self._read_exact(remote_reader, 2)
-            if srv_choice[0] != 0x05 or srv_choice[1] != 0x02:
-                # Предлагали только 0x02: любой иной выбор (включая непредложенный
-                # 0x00 «без авторизации») — отказ, а не молчаливая работа без пароля.
-                logger.error(
-                    "Внешний SOCKS5-прокси не принял метод Username/Password "
-                    "(выбран %s)",
-                    srv_choice[1] if len(srv_choice) > 1 else "?",
+                # 3. Соединение с внешним SOCKS5-прокси.
+                remote_reader, remote_writer = await asyncio.wait_for(
+                    asyncio.open_connection(self.remote_host, self.remote_port), timeout=10.0
                 )
-                local_writer.write(b"\x05\x01\x00\x01\x00\x00\x00\x00\x00\x00")
-                await local_writer.drain()
-                return
-            # 4. RFC 1929 авторизация на внешнем прокси.
-            u_bytes = self.username.encode("utf-8")
-            p_bytes = self.password.encode("utf-8")
-            remote_writer.write(
-                b"\x01"
-                + struct.pack("B", len(u_bytes))
-                + u_bytes
-                + struct.pack("B", len(p_bytes))
-                + p_bytes
-            )
-            await remote_writer.drain()
-            auth_resp = await self._read_exact(remote_reader, 2)
-            if auth_resp != b"\x01\x00":  # RFC 1929: версия 0x01, статус 0x00
-                logger.error(
-                    "Ошибка авторизации на внешнем SOCKS5-прокси %s:%s",
-                    self.remote_host,
-                    self.remote_port,
+                remote_writer.write(b"\x05\x01\x02")  # предлагаем Username/Password
+                await remote_writer.drain()
+                srv_choice = await self._read_exact(remote_reader, 2)
+                if srv_choice[0] != 0x05 or srv_choice[1] != 0x02:
+                    # Предлагали только 0x02: любой иной выбор (включая непредложенный
+                    # 0x00 «без авторизации») — отказ, а не молчаливая работа без пароля.
+                    logger.error(
+                        "Внешний SOCKS5-прокси не принял метод Username/Password "
+                        "(выбран %s)",
+                        srv_choice[1] if len(srv_choice) > 1 else "?",
+                    )
+                    local_writer.write(b"\x05\x01\x00\x01\x00\x00\x00\x00\x00\x00")
+                    await local_writer.drain()
+                    return
+                # 4. RFC 1929 авторизация на внешнем прокси.
+                u_bytes = self.username.encode("utf-8")
+                p_bytes = self.password.encode("utf-8")
+                remote_writer.write(
+                    b"\x01"
+                    + struct.pack("B", len(u_bytes))
+                    + u_bytes
+                    + struct.pack("B", len(p_bytes))
+                    + p_bytes
                 )
-                local_writer.write(b"\x05\x01\x00\x01\x00\x00\x00\x00\x00\x00")
+                await remote_writer.drain()
+                auth_resp = await self._read_exact(remote_reader, 2)
+                if auth_resp != b"\x01\x00":  # RFC 1929: версия 0x01, статус 0x00
+                    logger.error(
+                        "Ошибка авторизации на внешнем SOCKS5-прокси %s:%s",
+                        self.remote_host,
+                        self.remote_port,
+                    )
+                    local_writer.write(b"\x05\x01\x00\x01\x00\x00\x00\x00\x00\x00")
+                    await local_writer.drain()
+                    return
+                # 5. CONNECT к цели на внешнем прокси; ответ пробрасываем браузеру как есть.
+                remote_writer.write(b"\x05\x01\x00" + bytes(raw_target))
+                await remote_writer.drain()
+                srv_rep_head = await self._read_exact(remote_reader, 4)
+                if srv_rep_head[0] != 0x05 or srv_rep_head[2] != 0 or srv_rep_head[3] not in (1, 3, 4):
+                    local_writer.write(b"\x05\x01\x00\x01\x00\x00\x00\x00\x00\x00")
+                    await local_writer.drain()
+                    return
+                rep_status, rep_atyp = srv_rep_head[1], srv_rep_head[3]
+                rep_rest = bytearray()
+                if rep_atyp == 0x01:
+                    rep_rest.extend(await self._read_exact(remote_reader, 6))
+                elif rep_atyp == 0x03:
+                    len_b = await self._read_exact(remote_reader, 1)
+                    rep_rest.extend(len_b)
+                    rep_rest.extend(await self._read_exact(remote_reader, len_b[0] + 2))
+                elif rep_atyp == 0x04:
+                    rep_rest.extend(await self._read_exact(remote_reader, 18))
+                local_writer.write(srv_rep_head + bytes(rep_rest))
                 await local_writer.drain()
-                return
-            # 5. CONNECT к цели на внешнем прокси; ответ пробрасываем браузеру как есть.
-            remote_writer.write(b"\x05\x01\x00" + bytes(raw_target))
-            await remote_writer.drain()
-            srv_rep_head = await self._read_exact(remote_reader, 4)
-            if srv_rep_head[0] != 0x05:
-                local_writer.write(b"\x05\x01\x00\x01\x00\x00\x00\x00\x00\x00")
-                await local_writer.drain()
-                return
-            rep_status, rep_atyp = srv_rep_head[1], srv_rep_head[3]
-            rep_rest = bytearray()
-            if rep_atyp == 0x01:
-                rep_rest.extend(await self._read_exact(remote_reader, 6))
-            elif rep_atyp == 0x03:
-                len_b = await self._read_exact(remote_reader, 1)
-                rep_rest.extend(len_b)
-                rep_rest.extend(await self._read_exact(remote_reader, len_b[0] + 2))
-            elif rep_atyp == 0x04:
-                rep_rest.extend(await self._read_exact(remote_reader, 18))
-            local_writer.write(srv_rep_head + bytes(rep_rest))
-            await local_writer.drain()
-            if rep_status != 0x00:
-                return
+                if rep_status != 0x00:
+                    return
 
             # 6. Прозрачный двунаправленный туннель. Завершение любого
             # направления (EOF/обрыв одной стороны) отменяет второе: иначе

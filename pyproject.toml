@@ -1,6 +1,6 @@
 [project]
 name = "brauzer-script"
-version = "0.1.0"
+version = "2.3.0"
 description = "Pinterest Portable - изолированные профили Camoufox (Firefox) с прокси под Windows"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"

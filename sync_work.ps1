@@ -41,8 +41,8 @@
     Явные аварийные режимы:
 
     -Full                : полное зеркало /MIR в выбранном направлении.
-                           ОПАСНО: лишнее в приёмнике удаляется (включая новые
-                           профили). Только для первичной выкладки.
+                           Лишний код удаляется. Прежние профили и ZIP сохраняются в .zwork/history.
+                           Используйте для первичной выкладки.
     -CodeOnly (FromWork) : зеркало только кода G: -> E: (перезапишет и удалит
                            лишнее на материнской). Для ToWork -CodeOnly не нужен:
                            там код и так режим по умолчанию.
@@ -108,7 +108,11 @@ if (Test-ProjectRoot $PSScriptRoot) {
     $ThisRoot = (Resolve-Path -LiteralPath $PSScriptRoot).Path
 }
 
-$FoundRoots = Find-ProjectRoots
+function Only-Candidate([string[]]$Candidates) {
+    if ($Candidates.Count -gt 1) { throw "Найдено несколько копий. Укажите -LocalPath и -WorkPath." }
+    return $Candidates
+}
+$FoundRoots = if (-not ($LocalPath -and $WorkPath)) { Find-ProjectRoots }
 
 if ($LocalPath) {
     $MotherPath = $LocalPath
@@ -117,7 +121,7 @@ if ($LocalPath) {
 } elseif (Test-ProjectRoot $DefaultMother) {
     $MotherPath = $DefaultMother
 } else {
-    $MotherPath = ($FoundRoots | Where-Object { $_ -ne $ThisRoot } | Select-Object -First 1)
+    $MotherPath = @(Only-Candidate @($FoundRoots | Where-Object { $_ -ne $ThisRoot }))[0]
 }
 
 if ($WorkPath) {
@@ -127,7 +131,7 @@ if ($WorkPath) {
 } elseif (Test-ProjectRoot $DefaultWork) {
     $WorkResolved = $DefaultWork
 } else {
-    $WorkResolved = ($FoundRoots | Where-Object { $_ -ne $MotherPath } | Select-Object -First 1)
+    $WorkResolved = @(Only-Candidate @($FoundRoots | Where-Object { $_ -ne $MotherPath }))[0]
 }
 
 if (-not $MotherPath -or -not (Test-ProjectRoot $MotherPath)) {
@@ -148,19 +152,46 @@ if ($Direction -eq 'ToWork') {
 # --- Защита от source == dest: зеркало каталога самого в себя запрещено ---
 $SourceFull = [System.IO.Path]::GetFullPath($Source).TrimEnd('\')
 $DestFull = [System.IO.Path]::GetFullPath($Dest).TrimEnd('\')
-if ($SourceFull.Equals($DestFull, [System.StringComparison]::OrdinalIgnoreCase)) {
-    throw "Источник и приёмник синхронизации совпадают ($SourceFull): зеркальное копирование каталога самого в себя запрещено."
+foreach ($root in @($SourceFull, $DestFull)) {
+    $item = Get-Item -LiteralPath $root -Force
+    while ($null -ne $item) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Корень проходит через ссылку." }
+        $item = $item.Parent
+    }
+}
+if (($SourceFull + '\').StartsWith($DestFull + '\', [StringComparison]::OrdinalIgnoreCase) -or
+    ($DestFull + '\').StartsWith($SourceFull + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Корни переноса совпадают или вложены."
+}
+
+# Проверка File ID также распознаёт SUBST и альтернативное представление корня.
+$py = @($PSScriptRoot, $SourceFull, $DestFull | ForEach-Object {
+    Join-Path $_ 'python\python.exe'
+} | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1)
+if ($py.Count) {
+    $py = $py[0]
+    & $py -B (Join-Path $PSScriptRoot 'engine\sync_data.py') $SourceFull $DestFull --check-roots
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} else {
+    # A source-only checkout has no portable Python. Refuse aliased roots for its code mirror.
+    $aliases = @(subst.exe | ForEach-Object { $_.Substring(0, 2) })
+    foreach ($path in @($SourceFull, $DestFull)) {
+        if ($path.StartsWith('\\') -or $aliases -contains $path.Substring(0, 2)) {
+            throw "Для проверки сетевых путей и SUBST нужен portable Python."
+        }
+    }
 }
 
 # --- Выбор режима ---
 $UseMirror = $false
 $MergePairs = @()
-$ExcludeDirs = @('.git', '.zwork', '__pycache__', 'rewies')
-$CodeExcludeDirs = @('.git', '.zwork', '__pycache__', 'rewies', 'profiles', 'python', 'camoufox_bin', 'wheelhouse', 'backups', 'logs')
+$ExcludeDirs = @('.git', '.zwork', '.profile-build-*', '__pycache__', 'rewies')
+$CodeExcludeDirs = @('.git', '.zwork', '.profile-build-*', '__pycache__', 'rewies', 'profiles', 'python', 'camoufox_bin', 'wheelhouse', 'backups', 'logs')
 
 if ($Full) {
-    $ModeLabel = 'полное зеркало /MIR (ОПАСНО: лишнее в приёмнике удаляется)'
+    $ModeLabel = 'полное зеркало приложения, старые профили и ZIP сохраняются в .zwork/history'
     $UseMirror = $true
+    $ExcludeDirs += @('profiles', 'backups')
 } elseif ($Direction -eq 'ToWork') {
     $ModeLabel = 'материнская -> рабочая, только код (профили на G: не трогаем)'
     $UseMirror = $true
@@ -224,66 +255,33 @@ if ($Direction -eq 'ToWork' -and -not $Full) {
     }
 }
 
-# --- Защита профилей от sync при запущенном браузере (P0-02, частично) ---
-# Режимы с профилями: слияние FromWork (profiles+backups) и -Full (зеркало всего).
-# Полная транзакционная sync с журналом версий здесь НЕ реализуется; обязательный
-# минимум — не копировать профиль, пока он открыт в любой из копий (иначе robocopy
-# может собрать несогласованный набор файлов сессии). Проба: (1) OS-блокировка нашего
-# profile.session.lock (msvcrt byte-lock из launcher, проба через .NET FileStream.Lock
-# на байт 0), (2) процесс camoufox.exe, в командной строке которого есть путь профиля.
+# Перенос данных удерживает эксклюзивные блокировки обеих копий.
+# Для внешнего запуска браузера дополнительно проверяются активные процессы.
 $ProfilesTouched = ($MergePairs -contains 'profiles') -or $Full
 if ($ProfilesTouched) {
-    function Test-ProfileLocked([string]$ProfileDir) {
-        $lockPath = Join-Path $ProfileDir 'profile.session.lock'
-        if (-not (Test-Path -LiteralPath $lockPath)) { return $false }
-        $fs = $null
-        try {
-            $fs = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite)
-            if ($fs.Length -gt 0) {
-                try { $fs.Lock(0, 1); $fs.Unlock(0, 1) } catch { return $true }
-            }
-        } catch {
-            # Открыть не смогли (шаринг/права) — не считаем занятым по этой пробе,
-            # вторая проба по процессу ниже всё равно сработает для живого браузера.
-        } finally {
-            if ($null -ne $fs) { $fs.Dispose() }
-        }
-        return $false
-    }
-    $CamoufoxCmdLines = @()
     try {
-        $CamoufoxCmdLines = @(Get-CimInstance Win32_Process -Filter "Name='camoufox.exe'" -ErrorAction SilentlyContinue | ForEach-Object { $_.CommandLine })
-    } catch { }
-    function Test-ProfileRunningProcess([string]$ProfileDir) {
-        $needle = $ProfileDir.TrimEnd('\').ToLower().Replace('/', '\')
-        foreach ($cl in $CamoufoxCmdLines) {
-            if ($cl -and $cl.ToLower().Replace('/', '\').Contains($needle)) { return $true }
-        }
-        return $false
+        $cmdLines = @(Get-CimInstance Win32_Process -Filter "Name='camoufox.exe'" -ErrorAction Stop)
+    } catch {
+        Write-Host "Перенос остановлен: проверить процессы браузера через CIM не удалось."
+        exit 2
     }
-    $LockedProfiles = @()
-    foreach ($rootPath in @($Source, $Dest)) {
-        $profilesDir = Join-Path $rootPath 'profiles'
-        if (Test-Path -LiteralPath $profilesDir) {
-            foreach ($prof in Get-ChildItem -LiteralPath $profilesDir -Directory) {
-                if ((Test-ProfileLocked $prof.FullName) -or (Test-ProfileRunningProcess $prof.FullName)) {
-                    $LockedProfiles += $prof.FullName
-                }
+    foreach ($process in $cmdLines) {
+        if (-not $process.CommandLine) { Write-Host "Невозможно определить профиль работающего браузера."; exit 2 }
+        foreach ($root in @($SourceFull, $DestFull)) {
+            $prefix = [IO.Path]::Combine($root, 'profiles') + '\'
+            if ($process.CommandLine.Replace('/', '\').IndexOf($prefix, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                Write-Host "Закройте браузер перед переносом данных."
+                exit 2
             }
         }
     }
-    if ($LockedProfiles.Count -gt 0) {
-        if ($DryRun) {
-            Write-Host "ВНИМАНИЕ (dry-run): профили выглядят запущенными, настоящий sync был бы остановлен:" -ForegroundColor Yellow
-            $LockedProfiles | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }
-            Write-Host "Закройте окна браузеров этих профилей перед синхронизацией.`n" -ForegroundColor Yellow
-        } else {
-            Write-Host "Синхронизация остановлена: следующие профили запущены (копирование открытой сессии может дать несогласованный набор файлов):" -ForegroundColor Red
-            $LockedProfiles | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
-            Write-Host "Закройте окна браузеров этих профилей в обеих копиях и повторите.`n" -ForegroundColor Red
-            exit 2
-        }
-    }
+    if (-not $py) { throw "Для переноса данных требуется portable Python одной из копий." }
+    $script = Join-Path $PSScriptRoot 'engine\sync_data.py'
+    $options = @()
+    if ($DryRun) { $options += '--dry-run' }
+    if ($Full) { $options += '--full' }
+    & $py -B $script $SourceFull $DestFull @options
+    exit $LASTEXITCODE
 }
 
 $WorstCode = 0
@@ -295,31 +293,14 @@ function Invoke-Robo {
 }
 
 if ($UseMirror) {
-    $RoboArgs = @($Source, $Dest, '/MIR', '/R:2', '/W:3', '/NP', '/XD') + $ExcludeDirs + @('/XF', '*.pyc', '*.pyo', '.env')
+    $RoboArgs = @($Source, $Dest, '/MIR', '/R:2', '/W:3', '/NP', '/XJ', '/XD') + $ExcludeDirs + @('/XF', '*.pyc', '*.pyo', '.env')
     if ($DryRun) { $RoboArgs += '/L' }
     Invoke-Robo -RoboArgs $RoboArgs
 } elseif ($CodeMerge) {
     # Слияние кода без /MIR: /E копирует новое/изменённое, /XO не перезаписывает файлы новее на приёмнике
-    $RoboArgs = @($Source, $Dest, '/E', '/XO', '/R:2', '/W:3', '/NP', '/XD') + $ExcludeDirs + @('/XF', '*.pyc', '*.pyo', '.env')
+    $RoboArgs = @($Source, $Dest, '/E', '/XO', '/R:2', '/W:3', '/NP', '/XJ', '/XD') + $ExcludeDirs + @('/XF', '*.pyc', '*.pyo', '.env')
     if ($DryRun) { $RoboArgs += '/L' }
     Invoke-Robo -RoboArgs $RoboArgs
-} else {
-    foreach ($Sub in $MergePairs) {
-        $SrcSub = Join-Path $Source $Sub
-        $DstSub = Join-Path $Dest $Sub
-        if (-not (Test-Path -LiteralPath $SrcSub -PathType Container)) {
-            Write-Host "Пропуск (нет на источнике): $SrcSub" -ForegroundColor DarkGray
-            continue
-        }
-        if (-not $DryRun -and -not (Test-Path -LiteralPath $DstSub -PathType Container)) {
-            New-Item -ItemType Directory -Path $DstSub -Force | Out-Null
-        }
-        Write-Host "Слияние: $SrcSub -> $DstSub" -ForegroundColor Cyan
-        Write-Host "  Внимание: перед слиянием профилей закройте браузер на рабочей копии." -ForegroundColor Yellow
-        $RoboArgs = @($SrcSub, $DstSub, '/E', '/R:2', '/W:3', '/NP', '/XF', '*.pyc', '*.pyo', '.env')
-        if ($DryRun) { $RoboArgs += '/L' }
-        Invoke-Robo -RoboArgs $RoboArgs
-    }
 }
 
 if ($WorstCode -lt 8) {

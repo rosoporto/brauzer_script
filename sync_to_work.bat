@@ -5,4 +5,6 @@ rem Необязательный аргумент - путь рабочей ко
 rem   sync_to_work.bat H:\brauzer_script
 rem Если на рабочей найден хотфикс кода - батник остановится и подскажет.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0sync_work.ps1" -Direction ToWork %*
+set "RC=%ERRORLEVEL%"
 pause
+exit /b %RC%

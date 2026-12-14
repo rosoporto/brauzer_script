@@ -126,22 +126,10 @@ def _is_busy_error(exc: BaseException) -> bool:
     return any(marker in text for marker in _BUSY_MARKERS)
 
 
-_GEOIP_ERROR_MARKERS = (
-    "geoip",
-    "maxmind",
-    "mmdb",
-    "geoip2",
-    "geolocation",
-    "ip-api",
-    "ipify",
-    "ipinfo",
-)
-
-
 def _is_geoip_error(exc: BaseException) -> bool:
-    """Похоже ли исключение именно на сбой GeoIP-lookup (а не на любую ошибку запуска)."""
-    text = str(exc).lower()
-    return any(marker in text for marker in _GEOIP_ERROR_MARKERS)
+    from camoufox.exceptions import InvalidIP, NotInstalledGeoIPExtra, UnknownIPLocation
+
+    return isinstance(exc, (InvalidIP, NotInstalledGeoIPExtra, UnknownIPLocation))
 
 
 def _proxy_secrets(proxy: Optional[Dict[str, str]]) -> List[str]:
@@ -185,12 +173,14 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
 
     logger = utils.setup_logging(profile_dir.name)
     lock = utils.ProfileLock(profile_dir, logger)
-    exit_code = 0
-    exit_reason = "не запускался"
+    exit_code = 1
+    exit_reason = "подготовка не завершена"
     proxy: Optional[Dict[str, str]] = None
 
-    try:
+    def execute():
+        nonlocal exit_code, exit_reason, proxy
         try:
+            lock.acquire()
             config = _load_config(profile_dir, logger)
             proxy = utils.load_proxy(profile_dir)
             logger.info("Прокси: %s", utils.mask_proxy(proxy))
@@ -203,31 +193,24 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
                 config["humanize"],
             )
             utils.check_browser_lock(profile_dir, logger)
-            lock.acquire()
         except utils.PortableError as exc:
             exit_code = 3
             exit_reason = f"ошибка подготовки: {exc}"
             print(f"[ОШИБКА] {exc}")
             logger.error("Остановка: %s", exc)
-            return exit_code
+            return
 
         portable.install_runtime(logger)
 
-        # Аппаратный отпечаток профиля (fingerprint.json): загружаем закреплённый
-        # либо один раз мигрируем старый профиль. Повреждённый файл — стоп с
-        # кодом 3, файл не перезаписывается (как proxy.json).
+        # При обычном запуске отпечаток можно только прочитать.
         try:
-            fp_config = fingerprint_manager.load_or_migrate_fingerprint(
-                profile_dir,
-                fallback_os=config.get("os") or "windows",
-                fallback_window=config.get("window") or "1920x1080",
-            )
+            fp_config = fingerprint_manager.load_profile_fingerprint(profile_dir)
         except fingerprint_manager.FingerprintError as exc:
             exit_code = 3
             exit_reason = f"ошибка отпечатка профиля: {exc}"
             print(f"[ОШИБКА] {exc}")
             logger.error("Остановка по отпечатку: %s", exc)
-            return exit_code
+            return
         logger.info(
             "Отпечаток: экран %sx%s, CPU %s ядер, GPU %s",
             fp_config.get("screen.width"),
@@ -242,8 +225,9 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
         check = proxy_checker.check_proxy(proxy, logger=logger)
         if check["ok"]:
             kind = "прямое соединение" if proxy is None else f"прокси {utils.mask_proxy(proxy)}"
+            network_status = "Pinterest не подтверждён" if check.get("warning") else "Сеть OK"
             print(
-                f"Сеть OK ({kind}): выходной IP {check['exit_ip']}, "
+                f"{network_status} ({kind}): выходной IP {check['exit_ip']}, "
                 f"задержка ipify {check['latency_ms']} мс, Pinterest HTTP {check['pinterest_status'] or 'нет ответа'}"
             )
             if check.get("warning"):
@@ -255,7 +239,7 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
             print(f"          {check['error']}")
             print("          Запуск браузера отменён. Проверьте прокси: check_all_proxies.bat")
             logger.error("Проверка прокси провалена, запуск отменён: %s", check["error"])
-            return exit_code
+            return
         else:
             print(f"[ВНИМАНИЕ] Прямое соединение не отвечает: {check['error']}")
             print("           Продолжаю запуск без проверки сети.")
@@ -271,7 +255,7 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
                 "внутрь проекта."
             )
             logger.error("camoufox.exe отсутствует в %s", utils.CAMOUFOX_BIN)
-            return exit_code
+            return
 
         start_url = url_override or config["start_url"]
         from camoufox.sync_api import Camoufox  # импорт после применения патчей
@@ -297,13 +281,16 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
             try:
                 browser_proxy = {"server": bridge.start()}
             except Exception as exc:
-                bridge.stop()
+                try:
+                    bridge.stop()
+                except Exception as stop_error:
+                    logger.error("Ошибка остановки моста (%s)", type(stop_error).__name__)
                 bridge = None
                 exit_code = 3
-                exit_reason = f"не удалось поднять локальный SOCKS5-мост: {exc}"
-                print(f"[ОШИБКА] Не удалось поднять локальный SOCKS5-мост: {exc}")
-                logger.error("SOCKS5-мост не запустился: %s", exc)
-                return exit_code
+                exit_reason = f"не удалось поднять локальный SOCKS5-мост: {type(exc).__name__}"
+                print(f"[ОШИБКА] Не удалось поднять локальный SOCKS5-мост: {type(exc).__name__}")
+                logger.error("SOCKS5-мост не запустился: %s", type(exc).__name__)
+                return
         try:
             try:
                 camoufox_cm = Camoufox(**_launch_kwargs(profile_dir, config, browser_proxy, browser_path, config["geoip"], fp_config=fp_config))
@@ -317,12 +304,12 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
                         "[ОШИБКА] Профиль уже запущен в другом окне.\n"
                         "Закройте окно браузера этого профиля и попробуйте снова."
                     )
-                    logger.error("user_data_dir занят: %s", exc)
-                    return exit_code
+                    logger.error("user_data_dir занят")
+                    return
                 # Ретрай без GeoIP — только при ошибке, похожей именно на GeoIP-lookup.
                 # Прочие причины (библиотека, конфиг, процесс) всплывают как есть.
                 if config["geoip"] and _is_geoip_error(exc):
-                    logger.warning("Запуск с geoip=True не удался (%s) — повтор без GeoIP", exc)
+                    logger.warning("Запуск с geoip=True не удался (%s) — повтор без GeoIP", type(exc).__name__)
                     print("[ВНИМАНИЕ] Не удалось определить геолокацию по IP (нет сети?) — "
                           "запускаю без GeoIP.")
                     camoufox_cm = Camoufox(
@@ -333,36 +320,58 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
                 else:
                     raise
 
+            crashed = False
+            context_closed = False
+
+            def on_crash(*args):
+                nonlocal crashed
+                crashed = True
+
+            def on_close(*args):
+                nonlocal context_closed
+                context_closed = True
+
+            def watch_page(open_page):
+                open_page.on("crash", on_crash)
+
+            for open_page in context.pages:
+                watch_page(open_page)
+            context.on("page", watch_page)
+            context.on("close", on_close)
+
             # persistent_context уже создаёт стартовую вкладку: new_page() давал
             # второе пустое окно, поэтому переиспользуем существующую.
             page = context.pages[0] if context.pages else context.new_page()
-            logger.info("Открываю стартовую страницу: %s", start_url)
+            logger.info("Открываю стартовую страницу")
             try:
                 if start_url != "about:blank":  # вкладка и так на about:blank
                     page.goto(start_url, wait_until="domcontentloaded", timeout=90000)
             except Exception as exc:
-                logger.warning("Стартовая страница не открылась (%s) — окно остаётся открытым", exc)
-                print(f"[ВНИМАНИЕ] Стартовая страница не открылась: {exc}")
+                logger.warning("Стартовая страница не открылась (%s)", type(exc).__name__)
+                print("[ВНИМАНИЕ] Стартовая страница не открылась.")
 
             print(f"Профиль «{profile_dir.name}» запущен. Прокси: {utils.mask_proxy(proxy)}")
             print("Закройте окно браузера, чтобы завершить сессию и сохранить куки.")
 
             # Держим процесс, пока открыто хотя бы одно окно.
-            exit_reason = "окно браузера закрыто пользователем"
+            exit_code = 0
+            exit_reason = "контекст закрыт, причина неизвестна"
             deadline = time.monotonic() + close_after if close_after else None
             while True:
                 try:
-                    if not context.pages:
+                    if crashed or context_closed or not context.pages:
                         break
                     if deadline and time.monotonic() >= deadline:
                         exit_reason = f"сработало автозакрытие (--close-after {close_after} c)"
                         logger.info(exit_reason)
                         break
-                    context.pages[0].wait_for_timeout(1000)
+                    watched = context.pages[0]
+                    watched.wait_for_timeout(1000)
                 except Exception as exc:
                     if _is_context_closed_error(exc):
-                        # Браузер закрыли — контекст уже не отвечает.
-                        exit_reason = "контекст закрылся во время ожидания (окно закрыто)"
+                        if not context_closed and watched not in context.pages and context.pages:
+                            continue
+                        exit_reason = "контекст закрыт, причина неизвестна"
                     else:
                         exit_code = 1
                         exit_reason = (
@@ -371,6 +380,9 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
                         )
                         logger.error(exit_reason)
                     break
+            if crashed:
+                exit_code = 1
+                exit_reason = "аварийное завершение вкладки"
             logger.info(exit_reason)
         except utils.PortableError as exc:
             exit_code = 3
@@ -378,6 +390,7 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
             print(f"[ОШИБКА] {_scrub(str(exc), proxy)}")
             logger.error("Ошибка профиля: %s", _scrub(str(exc), proxy))
         except KeyboardInterrupt:
+            exit_code = 0
             exit_reason = "прервано пользователем (Ctrl+C)"
             print("\nПрервано пользователем — закрываю профиль.")
             logger.info(exit_reason)
@@ -390,25 +403,36 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
                 "Трассировка:\n%s", utils.masked_traceback(exc, _proxy_secrets(proxy))
             )
         finally:
-            if context is not None:
-                try:
-                    context.close()
-                    logger.info("Контекст закрыт, куки сохранены в %s", profile_dir / utils.BROWSER_DATA_DIRNAME)
-                except Exception as exc:
-                    logger.warning("Контекст закрылся с ошибкой: %s", _scrub(str(exc), proxy))
             if cm_entered and camoufox_cm is not None:
                 try:
                     camoufox_cm.__exit__(None, None, None)
                 except Exception as exc:
-                    logger.warning("Контекстный менеджер закрылся с ошибкой: %s", exc)
+                    if not _is_context_closed_error(exc):
+                        exit_code = exit_code or 1
+                        exit_reason += "; ошибка закрытия контекста"
+                        logger.warning("%s (%s)", exit_reason, type(exc).__name__)
             if bridge is not None:
                 try:
                     bridge.stop()
                 except Exception as exc:  # остановка моста не должна ронять завершение
-                    logger.warning("Локальный SOCKS5-мост остановился с ошибкой: %s", exc)
+                    exit_code = exit_code or 1
+                    exit_reason += "; ошибка остановки локального моста"
+                    logger.error("%s (%s)", exit_reason, type(exc).__name__)
                 bridge = None
+
+    try:
+        execute()
+    except Exception as exc:
+        exit_code = 1
+        exit_reason = f"сбой подготовки ({type(exc).__name__})"
+        logger.error(exit_reason)
+        print(f"[ОШИБКА] {exit_reason}")
     finally:
-        lock.release()
+        try:
+            lock.release()
+        except OSError:
+            exit_code = exit_code or 1
+            exit_reason += "; ошибка освобождения блокировки"
         logger.info(
             "Завершение работы профиля %s (код %s, причина: %s)",
             profile_dir.name,

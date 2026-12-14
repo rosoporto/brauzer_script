@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
@@ -20,7 +21,10 @@ import tempfile
 import traceback
 import uuid
 from logging.handlers import RotatingFileHandler
+from contextlib import ExitStack
 from pathlib import Path
+from engine.transfer_lock import project_lease
+from urllib.parse import quote, quote_plus
 from typing import Any, Dict, Optional
 
 # --------------------------------------------------------------------------- #
@@ -81,6 +85,30 @@ class ProfileBusy(PortableError):
 _LOGGER_NAME = "camoufox_portable"
 
 
+class ProjectLogHandler(RotatingFileHandler):
+    """Release the data file before another Windows process attempts rotation."""
+
+    def emit(self, record):
+        try:
+            with open(self.baseFilename + ".lock", "a+b") as guard:
+                guard.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(guard.fileno(), msvcrt.LK_LOCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(guard.fileno(), fcntl.LOCK_EX)
+                try:
+                    super().emit(record)
+                finally:
+                    if self.stream is not None:
+                        self.stream.close()
+                        self.stream = None
+                # Closing guard releases the OS lock, including after an exception.
+        except OSError:
+            self.handleError(record)
+
+
 def setup_logging(profile_name: Optional[str] = None) -> logging.Logger:
     """Ротируемый лог в logs/launcher.log. Пароли сюда попадать не должны."""
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -91,8 +119,8 @@ def setup_logging(profile_name: Optional[str] = None) -> logging.Logger:
     # Повторная инициализация (в т.ч. после multiprocessing spawn) не должна
     # плодить обработчики и дублировать строки.
     if not any(isinstance(h, RotatingFileHandler) for h in logger.handlers):
-        handler = RotatingFileHandler(
-            LOG_FILE, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS, encoding="utf-8"
+        handler = ProjectLogHandler(
+            LOG_FILE, delay=True, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS, encoding="utf-8"
         )
         handler.setFormatter(
             logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%Y-%m-%d %H:%M:%S")
@@ -142,19 +170,18 @@ def mask_proxy(proxy: Optional[Dict[str, Any]]) -> str:
 
 def mask_text(text: str) -> str:
     """Маскирует пароль внутри произвольной строки вида scheme://user:pass@host."""
-    return re.sub(r"(://[^:/@\s]+:)[^@\s]+(@)", r"\1***\2", text)
+    return re.sub(r"(://[^:/@\s]+:)[^/\s?#]*(@)", r"\1***\2", text)
 
 
 def scrub_secrets(text: str, secrets=()) -> str:
-    """Централизованная чистка текста перед логом/консолью: сначала URL-маска,
-    затем дословная замена известных секретов (пароль может оказаться в тексте
-    не как часть URL — например, в repr словаря прокси)."""
-    out = mask_text(str(text))
-    for secret in secrets or ():
-        value = str(secret or "")
-        if len(value) >= 4:
-            out = out.replace(value, "***")
-    return out
+    """Очищает известные реквизиты до маскирования URL."""
+    variants = set()
+    for value in filter(None, secrets or ()):
+        variants.update((value, quote(value, safe=""), quote_plus(value), repr(value)[1:-1]))
+    out = str(text)
+    for value in sorted(variants, key=len, reverse=True):
+        out = out.replace(value, "***")
+    return mask_text(out)
 
 
 def masked_traceback(exc: BaseException, secrets=()) -> str:
@@ -189,7 +216,7 @@ def read_json_file(path: Path, *, what: str) -> Dict[str, Any]:
         raise ConfigError(f"{what}: файл не найден — {path}")
     try:
         raw = path.read_text(encoding="utf-8-sig")
-    except OSError as exc:
+    except (UnicodeDecodeError, OSError) as exc:
         raise ConfigError(f"{what}: не удалось прочитать {path}: {exc}") from exc
     if not raw.strip():
         raise ConfigError(f"{what}: файл пуст — {path}")
@@ -235,7 +262,7 @@ def parse_proxy(raw: str) -> Optional[Dict[str, str]]:
     text = (raw or "").strip()
     if not text:
         return None
-    if " " in text or "\t" in text:
+    if any(ch.isspace() or ord(ch) < 32 for ch in text):
         raise ProxyError(
             "Строка прокси не должна содержать пробелов. "
             "Ожидается один из форматов: http://ip:port:login:password, "
@@ -250,7 +277,7 @@ def parse_proxy(raw: str) -> Optional[Dict[str, str]]:
         scheme = scheme.strip().lower()
         if scheme not in SUPPORTED_SCHEMES:
             raise ProxyError(
-                f"Неизвестная схема прокси «{scheme}://». "
+                "Неизвестная схема прокси. "
                 "Поддерживаются http, https, socks5 и socks5h."
             )
     rest = rest.strip().rstrip("/")
@@ -263,6 +290,9 @@ def parse_proxy(raw: str) -> Optional[Dict[str, str]]:
                 "В строке вида user@host:port не указан пароль. "
                 "Ожидается http://login:password@ip:port."
             )
+    elif rest.startswith("["):
+        hostport = rest
+        username = password = None
     else:
         parts = rest.split(":")
         if len(parts) == 2:
@@ -283,15 +313,22 @@ def parse_proxy(raw: str) -> Optional[Dict[str, str]]:
 
     host, sep, port_text = hostport.rpartition(":")
     if not sep or not host:
-        raise ProxyError(f"Не указан порт прокси в «{hostport}». Ожидается ip:port.")
-    if any(ch in host for ch in ' /\\@"'):
-        raise ProxyError(f"Недопустимый адрес прокси «{host}».")
+        raise ProxyError("Не указан адрес или порт прокси.")
+    if host.startswith("["):
+        try:
+            if not host.endswith("]"):
+                raise ValueError
+            ipaddress.IPv6Address(host[1:-1])
+        except ValueError:
+            raise ProxyError("Некорректный IPv6-адрес прокси.") from None
+    elif any(ch in host for ch in ' /\\@"[]:?#') or any(ch.isspace() for ch in host):
+        raise ProxyError("Недопустимый адрес прокси.")
     try:
         port = int(port_text)
     except ValueError:
-        raise ProxyError(f"Порт прокси «{port_text}» не является числом.") from None
+        raise ProxyError("Порт прокси должен быть числом.") from None
     if not 1 <= port <= 65535:
-        raise ProxyError(f"Порт прокси {port} вне диапазона 1–65535.")
+        raise ProxyError("Порт прокси вне диапазона 1–65535.")
 
     proxy: Dict[str, str] = {"server": f"{scheme}://{host}:{port}"}
     if username:
@@ -318,18 +355,27 @@ def load_proxy(profile_dir: Path) -> Optional[Dict[str, str]]:
         )
     data = read_json_file(path, what="Настройки прокси")
 
+    return parse_proxy_payload(data)
+
+
+def parse_proxy_payload(data):
+    """Общий разбор объекта из файла профиля и из ZIP."""
     raw = data.get("raw")
     if isinstance(raw, str) and raw.strip():
         # Строка в исходном виде — источник истины (её вводил пользователь).
         return parse_proxy(raw)
 
     server = data.get("server")
+    if server is not None and not isinstance(server, str):
+        raise ConfigError("Поле server должно быть строкой.")
+    if any(data.get(key) is not None and not isinstance(data[key], str) for key in ("username", "password")):
+        raise ConfigError("Реквизиты прокси должны быть строками.")
     if isinstance(raw, str) and not raw.strip() and (server is None or not str(server).strip()):
         # Профиль без прокси: raw и server пусты — это нормально.
         return None
     if not isinstance(server, str) or not server.strip():
         raise ConfigError(
-            f"Настройки прокси: в {path.name} нет поля «raw» или «server». "
+            "Настройки прокси: в proxy.json нет поля «raw» или «server». "
             "Ожидается {\"raw\": \"http://ip:port:login:password\"}."
         )
     # Обратная совместимость: файл, записанный в формате Playwright.
@@ -396,9 +442,23 @@ class ProfileLock:
         self.path = profile_dir / SESSION_LOCK_NAME
         self.logger = logger
         self._fh = None
+        self._lease = ExitStack()
 
     def acquire(self) -> None:
-        self.profile_dir.mkdir(parents=True, exist_ok=True)
+        root = self.profile_dir.parent.parent if self.profile_dir.parent.name.casefold() == "profiles" else ROOT
+        try:
+            self._lease.enter_context(project_lease(root))
+            self._acquire_byte()
+        except OSError as exc:
+            self._lease.close()
+            raise ProfileBusy(str(exc)) from exc
+        except BaseException:
+            self._lease.close()
+            raise
+
+    def _acquire_byte(self) -> None:
+        if not self.profile_dir.is_dir():
+            raise ProfileBusy("Папка профиля недоступна.")
         try:
             fh = open(self.path, "a+b")
         except OSError as exc:
@@ -422,6 +482,7 @@ class ProfileLock:
 
     def release(self) -> None:
         if not self._fh:
+            self._lease.close()
             return
         try:
             _unlock_byte(self._fh)
@@ -431,6 +492,7 @@ class ProfileLock:
             self._fh.close()
         finally:
             self._fh = None
+            self._lease.close()
 
 
 def _lock_byte(fh) -> None:
