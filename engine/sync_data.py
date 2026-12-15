@@ -245,6 +245,20 @@ def publish(source, destination, state, *, full):
         return True
 
 
+def check_application_state(source, dest, *, mirror):
+    """Only a retry from the original source may use an unfinished installation."""
+    for root in (source, dest):
+        marker = root / ".zwork" / "application.pending"
+        ordinary(marker)
+        if not marker.exists():
+            continue
+        if root == dest and mirror:
+            pending = utils.read_json_file(marker, what="Журнал обновления приложения")
+            if pending.get("source") == str(source):
+                continue
+        raise OSError(f"Повторите -Full из прежнего источника в прежнем направлении. Журнал: {marker}")
+
+
 def mirror_application(source, dest, dry_run):
     excluded = (".git", ".zwork", ".venv", "venv", "logs", "__pycache__", "rewies", "profiles", "backups")
     def arguments(origin, target):
@@ -254,10 +268,6 @@ def mirror_application(source, dest, dry_run):
 
     marker = dest / ".zwork" / "application.pending"
     if not dry_run:
-        if marker.exists():
-            pending = utils.read_json_file(marker, what="Журнал обновления приложения")
-            if pending.get("source") != str(source):
-                raise OSError(f"Повторите обновление из прежнего источника. Журнал: {marker}")
         previous = dest / ".zwork" / "history" / ("application-" + uuid.uuid4().hex)
         check_state_path(dest, previous)
         previous.mkdir(parents=True)
@@ -287,6 +297,7 @@ def transfer(source, dest, *, full=False, dry_run=False, mirror=False):
         else:
             for root in sorted((source, dest), key=lambda p: str(p).casefold()):
                 locks.enter_context(project_lease(root, exclusive=True))
+            check_application_state(source, dest, mirror=mirror)
             recover(source)
             recover(dest)
         groups = [(kind, entries(source, kind), entries(dest, kind)) for kind in COLLECTIONS]

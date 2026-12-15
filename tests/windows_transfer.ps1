@@ -24,6 +24,21 @@ try {
   Run-Transfer FromWork @('-Full')
   if ((Get-Content (Join-Path $mother "profiles\acc\marker")) -ne 'generation2') { throw "failed Full" }
   Run-Transfer ToWork @('-Full')
+  $pending = Join-Path $work '.zwork\application.pending'
+  $codeFile = Join-Path $work 'partial.py'
+  Set-Content $codeFile '# incomplete'
+  Set-Content $pending (@{source=$mother} | ConvertTo-Json) -Encoding UTF8
+  Run-Transfer FromWork @('-CodeMerge') 2
+  Run-Transfer FromWork @('-CodeOnly') 2
+  Run-Transfer FromWork @('-Full') 2
+  Run-Transfer ToWork @('-Force') 2
+  if ((Test-Path (Join-Path $mother 'partial.py')) -or -not (Test-Path $pending)) { throw "pending bypass" }
+  Run-Transfer ToWork @('-Full')
+  if (Test-Path $pending) { throw "retry failed" }
+  $busy = [IO.File]::Open((Join-Path $mother '.zwork\transfer.lock'), 'Open', 'ReadWrite', 'ReadWrite')
+  try { Run-Transfer FromWork @('-CodeMerge') 2 } finally { $busy.Dispose() }
+  Run-Transfer FromWork @('-CodeMerge')
+  if (-not (Test-Path (Join-Path $mother 'partial.py'))) { throw "code copy failed after release" }
   $hidden = Join-Path $work "profiles\hidden"
   [void](New-Item -ItemType Directory -Path $hidden)
   (Get-Item $hidden).Attributes = [IO.FileAttributes]::Hidden

@@ -48,7 +48,8 @@
                            там код и так режим по умолчанию.
 
     Никогда не синхронизируются: .git (история — на материнской), .zwork,
-    __pycache__, *.pyc/*.pyo.  -DryRun — только план robocopy /L.
+    __pycache__, *.pyc/*.pyo.
+    -DryRun выводит план. Для данных создаётся только служебная блокировка.
 
     Перед FromWork (слияние профилей) закройте браузер на рабочей копии.
 
@@ -284,23 +285,52 @@ if ($ProfilesTouched) {
     exit $LASTEXITCODE
 }
 
-$WorstCode = 0
+# Те же блокировки, что и в engine/transfer_lock.py. Не даём режимам
+# копирования кода использовать частично обновлённую установку.
+$leases = @()
+try {
+    foreach ($root in (@($SourceFull, $DestFull) | Sort-Object)) {
+        $state = Join-Path $root '.zwork'
+        $lock = Join-Path $state 'transfer.lock'
+        foreach ($path in @($state, $lock)) {
+            if ((Test-Path -LiteralPath $path) -and
+                ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Недопустимая ссылка в каталоге блокировок."
+            }
+        }
+        if (-not $DryRun) {
+            [void][IO.Directory]::CreateDirectory($state)
+            $leases += [IO.File]::Open($lock, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        }
+        if (Test-Path -LiteralPath (Join-Path $state 'application.pending')) {
+            Write-Host "Обновление прервано. Повторите -Full из прежнего источника в прежнем направлении."
+            exit 2
+        }
+    }
 
-function Invoke-Robo {
-    param([string[]]$RoboArgs)
-    & robocopy @RoboArgs
-    $script:WorstCode = [Math]::Max($script:WorstCode, $LASTEXITCODE)
-}
+    $WorstCode = 0
 
-if ($UseMirror) {
-    $RoboArgs = @($Source, $Dest, '/MIR', '/R:2', '/W:3', '/NP', '/XJ', '/XD') + $ExcludeDirs + @('/XF', '*.pyc', '*.pyo', '.env')
-    if ($DryRun) { $RoboArgs += '/L' }
-    Invoke-Robo -RoboArgs $RoboArgs
-} elseif ($CodeMerge) {
-    # Слияние кода без /MIR: /E копирует новое/изменённое, /XO не перезаписывает файлы новее на приёмнике
-    $RoboArgs = @($Source, $Dest, '/E', '/XO', '/R:2', '/W:3', '/NP', '/XJ', '/XD') + $ExcludeDirs + @('/XF', '*.pyc', '*.pyo', '.env')
-    if ($DryRun) { $RoboArgs += '/L' }
-    Invoke-Robo -RoboArgs $RoboArgs
+    function Invoke-Robo {
+        param([string[]]$RoboArgs)
+        & robocopy @RoboArgs
+        $script:WorstCode = [Math]::Max($script:WorstCode, $LASTEXITCODE)
+    }
+
+    if ($UseMirror) {
+        $RoboArgs = @($Source, $Dest, '/MIR', '/R:2', '/W:3', '/NP', '/XJ', '/XD') + $ExcludeDirs + @('/XF', '*.pyc', '*.pyo', '.env')
+        if ($DryRun) { $RoboArgs += '/L' }
+        Invoke-Robo -RoboArgs $RoboArgs
+    } elseif ($CodeMerge) {
+        # Слияние кода без /MIR: /E копирует новое/изменённое, /XO не перезаписывает файлы новее на приёмнике
+        $RoboArgs = @($Source, $Dest, '/E', '/XO', '/R:2', '/W:3', '/NP', '/XJ', '/XD') + $ExcludeDirs + @('/XF', '*.pyc', '*.pyo', '.env')
+        if ($DryRun) { $RoboArgs += '/L' }
+        Invoke-Robo -RoboArgs $RoboArgs
+    }
+} catch [System.IO.IOException] {
+    Write-Host "Копия занята или недоступна. $($_.Exception.Message)"
+    exit 2
+} finally {
+    foreach ($lease in $leases) { $lease.Dispose() }
 }
 
 if ($WorstCode -lt 8) {

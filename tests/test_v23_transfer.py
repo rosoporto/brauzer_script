@@ -131,6 +131,24 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(next((self.dest / ".zwork/history").rglob("marker")).read_bytes(), b"old")
         self.assertTrue((self.dest / ".zwork/pending.json").exists())
 
+    def test_incomplete_application_cannot_be_sent_back_to_original(self):
+        self.assertEqual(sync_data.transfer(self.source, self.dest), 0)
+        (self.a / "marker").write_bytes(b"new")
+        for root in (self.source, self.dest):
+            (root / "engine").mkdir()
+            (root / "engine/launcher.py").touch()
+            (root / "sync_work.ps1").touch()
+        state = self.dest / ".zwork"
+        utils.atomic_write_json(state / "application.pending", {"source": str(self.source)})
+        with patch.object(sync_data, "mirror_application") as mirror:
+            with self.assertRaisesRegex(OSError, "application.pending"):
+                sync_data.transfer(self.dest, self.source, full=True, mirror=True)
+            with self.assertRaisesRegex(OSError, "application.pending"):
+                sync_data.transfer(self.source, self.dest)
+            mirror.assert_not_called()
+        self.assertTrue((state / "application.pending").exists())
+        self.assertEqual((self.b / "marker").read_bytes(), b"old")
+
     def test_interrupted_application_copy_blocks_launch_until_retry(self):
         with patch.object(sync_data.subprocess, "run") as run:
             run.side_effect = [type("Result", (), {"returncode": code})() for code in (1, 8)]
