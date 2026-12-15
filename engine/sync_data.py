@@ -4,12 +4,15 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import shutil
+import stat
 import sys
 import tempfile
+import time
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -19,7 +22,7 @@ from engine import utils
 from engine.transfer_lock import project_lease
 
 COLLECTIONS = ("profiles", "backups")
-LOCK_PATHS = {"/profile.session.lock", "/browser_data/parent.lock"}
+LOCK_PATHS = {f"/{utils.SESSION_LOCK_NAME}".casefold(), f"/{utils.BROWSER_DATA_DIRNAME}/parent.lock".casefold()}
 
 
 def ordinary(path: Path):
@@ -68,17 +71,42 @@ def inventory(path: Path):
     return result
 
 
-def check_idle(profile):
+@contextmanager
+def profile_guard(profile):
     ordinary(profile)
     ordinary(profile / utils.BROWSER_DATA_DIRNAME)
     ordinary(profile / utils.BROWSER_DATA_DIRNAME / "parent.lock")
-    utils.check_browser_lock(profile)
     lock = profile / utils.SESSION_LOCK_NAME
-    if lock.exists():
-        ordinary(lock)
-        with lock.open("r+b") as stream:
-            utils._lock_byte(stream)
-            utils._unlock_byte(stream)
+    ordinary(lock)
+    with ExitStack() as stack:
+        stream = stack.enter_context(lock.open("a+b"))
+        stream.seek(0, 2)
+        if stream.tell() == 0:
+            stream.write(b"\0")
+            stream.flush()
+        stream.seek(0)
+        utils._lock_byte(stream)
+        stack.callback(utils._unlock_byte, stream)
+        parent = profile / utils.BROWSER_DATA_DIRNAME / "parent.lock"
+        if parent.exists() and sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            create = kernel.CreateFileW
+            create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+            create.restype = wintypes.HANDLE
+            handle = create(str(parent), 0x80000000, 0, None, 3, 0x80, None)
+            if handle == ctypes.c_void_p(-1).value:
+                raise OSError("Профиль браузера занят или недоступен")
+            stack.callback(kernel.CloseHandle, wintypes.HANDLE(handle))
+        else:
+            utils.check_browser_lock(profile)
+        yield
+
+
+def check_idle(profile):
+    with profile_guard(profile):
+        pass
 
 
 def entries(root, kind):
@@ -94,11 +122,27 @@ def entries(root, kind):
         if kind == "profiles":
             if not path.is_dir():
                 continue
-            check_idle(path)
         elif not path.is_file() or path.suffix.lower() != ".zip":
             continue
+        if any(existing.casefold() == path.name.casefold() for existing in result):
+            raise OSError(f"Имена в {folder} совпадают без учёта регистра")
         result[path.name] = path
     return result
+
+
+def tree_digest(path):
+    return hashlib.sha256(json.dumps(inventory(path), sort_keys=True).encode()).hexdigest()
+
+
+def rename_retry(source, destination):
+    for attempt in range(6):
+        try:
+            source.rename(destination)
+            return
+        except OSError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32) or attempt == 5:
+                raise
+            time.sleep(0.2 * (attempt + 1))
 
 
 def recover(dest):
@@ -107,16 +151,25 @@ def recover(dest):
     ordinary(journal)
     if not journal.exists():
         return
-    item = utils.read_json_file(journal, what="Журнал переноса")
-    kind, name, token = item["kind"], item["name"], item["version"]
-    if kind not in COLLECTIONS or Path(name).name != name or name in (".", "..") or uuid.UUID(token).hex != token:
-        raise ValueError("Некорректный журнал переноса")
+    try:
+        item = utils.read_json_file(journal, what="Журнал переноса")
+        kind, name, token = item["kind"], item["name"], item["version"]
+        expected = item.get("expected")
+        if (not all(isinstance(v, str) for v in (kind, name, token)) or kind not in COLLECTIONS
+                or Path(name).name != name or name in (".", "..") or uuid.UUID(token).hex != token
+                or (expected is not None and (not isinstance(expected, str) or len(expected) != 64
+                    or any(c not in "0123456789abcdef" for c in expected)))):
+            raise ValueError("неверные поля")
+    except (utils.PortableError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"Повреждён журнал {journal}. Проверьте версии в {state / 'history'}") from exc
     live = dest / kind / name
     old = state / "history" / token / name
     for path in (live.parent, live, old.parent.parent, old.parent, old):
         ordinary(path)
+    if live.exists() and old.exists() and (expected is None or tree_digest(live) != expected):
+        raise OSError(f"Непроверенная версия {live}. Прежняя версия сохранена в {old}; журнал {journal} сохранён.")
     if not live.exists() and old.exists():
-        old.rename(live)
+        rename_retry(old, live)
     if not live.exists():
         raise OSError("Восстановление требует проверки версий в .zwork")
     journal.unlink()
@@ -138,6 +191,17 @@ def publish(source, destination, state, *, full):
             shutil.copy2(source, staged)
         if inventory(staged) != before or inventory(source) != before:
             raise OSError("Исходные данные изменились во время копирования")
+        files = [staged] if staged.is_file() else (p for p in staged.rglob("*") if p.is_file())
+        for file in files:
+            mode = file.stat().st_mode
+            try:
+                if not mode & stat.S_IWRITE:
+                    file.chmod(mode | stat.S_IWRITE)
+                with file.open("r+b") as stream:
+                    os.fsync(stream.fileno())
+            finally:
+                if not mode & stat.S_IWRITE:
+                    file.chmod(mode)
         destination.parent.mkdir(exist_ok=True)
         if not destination.exists():
             staged.rename(destination)
@@ -163,33 +227,76 @@ def publish(source, destination, state, *, full):
         check_state_path(state, old)
         old.parent.mkdir(parents=True)
         journal = state / "pending.json"
-        utils.atomic_write_json(journal, dict(kind=destination.parent.name, name=destination.name, version=token))
-        destination.rename(old)
-        staged.rename(destination)
+        expected = hashlib.sha256(json.dumps(before, sort_keys=True).encode()).hexdigest()
+        utils.atomic_write_json(journal, dict(kind=destination.parent.name, name=destination.name, version=token, expected=expected))
+        try:
+            rename_retry(destination, old)
+        except OSError:
+            journal.unlink()
+            raise
+        try:
+            rename_retry(staged, destination)
+        except OSError:
+            if not destination.exists():
+                rename_retry(old, destination)
+                journal.unlink()
+            raise
         journal.unlink()
         return True
 
 
 def mirror_application(source, dest, dry_run):
-    args = ["robocopy", str(source), str(dest), "/MIR", "/R:2", "/W:3", "/NP", "/XJ",
-            "/XD", ".git", ".zwork", "__pycache__", "rewies", ".profile-build-*", "profiles", "backups",
-            "/XF", "*.pyc", "*.pyo", ".env"]
+    excluded = (".git", ".zwork", ".venv", "venv", "logs", "__pycache__", "rewies", "profiles", "backups")
+    def arguments(origin, target):
+        return ["robocopy", str(origin), str(target), "/E", "/R:2", "/W:3", "/NP", "/XJ",
+                "/XD", *(str(origin / name) for name in excluded), ".profile-build-*",
+                "/XF", "*.pyc", "*.pyo", ".env*"]
+
+    marker = dest / ".zwork" / "application.pending"
+    if not dry_run:
+        if marker.exists():
+            pending = utils.read_json_file(marker, what="Журнал обновления приложения")
+            if pending.get("source") != str(source):
+                raise OSError(f"Повторите обновление из прежнего источника. Журнал: {marker}")
+        previous = dest / ".zwork" / "history" / ("application-" + uuid.uuid4().hex)
+        check_state_path(dest, previous)
+        previous.mkdir(parents=True)
+        result = subprocess.run(arguments(dest, previous), check=False).returncode
+        if result >= 8:
+            raise OSError(f"Не удалось сохранить предыдущие файлы приложения: robocopy {result}")
+        print(f"Предыдущие файлы приложения сохранены в {previous}")
+        utils.atomic_write_json(marker, {"source": str(source), "previous": str(previous)})
+    args = arguments(source, dest)
     if dry_run:
         args.append("/L")
     code = subprocess.run(args, check=False).returncode
     if code >= 8:
         raise OSError(f"Ошибка копирования приложения: robocopy {code}")
+    if not dry_run:
+        marker.unlink()
 
 
 def transfer(source, dest, *, full=False, dry_run=False, mirror=False):
     source, dest = distinct_roots(source, dest)
+    if mirror and not ((source / "engine" / "launcher.py").is_file() and (source / "sync_work.ps1").is_file()):
+        raise OSError("Источник не является копией приложения")
     with ExitStack() as locks:
-        if not dry_run:
+        if dry_run:
+            for root in sorted((source, dest), key=lambda p: str(p).casefold()):
+                locks.enter_context(project_lease(root))
+        else:
             for root in sorted((source, dest), key=lambda p: str(p).casefold()):
                 locks.enter_context(project_lease(root, exclusive=True))
             recover(source)
             recover(dest)
         groups = [(kind, entries(source, kind), entries(dest, kind)) for kind in COLLECTIONS]
+        history = dest / ".zwork" / "history"
+        if history.is_dir():
+            print(f"Предыдущие версии хранятся в {history}; свободно {shutil.disk_usage(dest).free // (1024 * 1024)} МиБ.")
+        if full:
+            for kind, incoming, existing in groups:
+                if not incoming and existing:
+                    raise OSError(f"В источнике нет {kind}, но в приёмнике есть данные. Перенос остановлен.")
         if mirror:
             mirror_application(source, dest, dry_run)
         clean = True
@@ -198,13 +305,22 @@ def transfer(source, dest, *, full=False, dry_run=False, mirror=False):
                 if dry_run:
                     print(f"Проверка описи при переносе: {kind}/{name}")
                     continue
-                if not publish(item, dest / kind / name, dest / ".zwork", full=full):
+                if kind == "profiles":
+                    with profile_guard(item):
+                        target = dest / kind / name
+                        if target.exists():
+                            check_idle(target)
+                        if not publish(item, target, dest / ".zwork", full=full):
+                            clean = False
+                elif not publish(item, dest / kind / name, dest / ".zwork", full=full):
                     clean = False
             if full and not dry_run:
                 for name in existing.keys() - incoming.keys():
                     if any(name.casefold() == key.casefold() for key in incoming):
                         continue
                     # Одна операция rename: после прерывания доступна ровно одна копия.
+                    if kind == "profiles":
+                        check_idle(existing[name])
                     old = dest / ".zwork" / "history" / uuid.uuid4().hex / name
                     check_state_path(dest, old)
                     old.parent.mkdir(parents=True)

@@ -1,5 +1,6 @@
 """One project-wide shared lease for normal use, exclusive for data transfer."""
 import os
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -25,7 +26,11 @@ def project_lease(root: Path, *, exclusive=False):
         open_file.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
                               wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
         open_file.restype = wintypes.HANDLE
-        handle = open_file(str(path), 0xC0000000, 0 if exclusive else 3, None, 4, 0x80, None)
+        for attempt in range(4):
+            handle = open_file(str(path), 0xC0000000, 0 if exclusive else 3, None, 4, 0x80, None)
+            if handle != ctypes.c_void_p(-1).value or ctypes.get_last_error() != 32 or attempt == 3:
+                break
+            time.sleep(0.15)
         if handle == ctypes.c_void_p(-1).value:
             raise TransferBusy(f"Копия занята или недоступна (Windows {ctypes.get_last_error()}): {root}")
         def release():
@@ -40,7 +45,7 @@ def project_lease(root: Path, *, exclusive=False):
             raise TransferBusy("Копия занята переносом или запуском") from exc
         release = fh.close
     try:
-        if not exclusive and (state / "pending.json").exists():
+        if not exclusive and any((state / name).exists() for name in ("pending.json", "application.pending")):
             raise TransferBusy("Прерван перенос. Повторите перенос для восстановления.")
         yield
     finally:

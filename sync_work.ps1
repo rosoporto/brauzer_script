@@ -40,8 +40,8 @@
 
     Явные аварийные режимы:
 
-    -Full                : полное зеркало /MIR в выбранном направлении.
-                           Лишний код удаляется. Прежние профили и ZIP сохраняются в .zwork/history.
+    -Full                : перенос профилей и ZIP целыми версиями.
+                           Файлы приложения обновляются, прежние сохраняются в истории.
                            Используйте для первичной выкладки.
     -CodeOnly (FromWork) : зеркало только кода G: -> E: (перезапишет и удалит
                            лишнее на материнской). Для ToWork -CodeOnly не нужен:
@@ -189,7 +189,7 @@ $ExcludeDirs = @('.git', '.zwork', '.profile-build-*', '__pycache__', 'rewies')
 $CodeExcludeDirs = @('.git', '.zwork', '.profile-build-*', '__pycache__', 'rewies', 'profiles', 'python', 'camoufox_bin', 'wheelhouse', 'backups', 'logs')
 
 if ($Full) {
-    $ModeLabel = 'полное зеркало приложения, старые профили и ZIP сохраняются в .zwork/history'
+    $ModeLabel = 'перенос приложения и данных с сохранением предыдущих файлов'
     $UseMirror = $true
     $ExcludeDirs += @('profiles', 'backups')
 } elseif ($Direction -eq 'ToWork') {
