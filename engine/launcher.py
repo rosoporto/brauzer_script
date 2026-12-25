@@ -86,6 +86,40 @@ def _is_socks_auth(proxy: Optional[Dict[str, str]]) -> bool:
     return scheme in ("socks5", "socks5h")
 
 
+def _fit_profile_window(fp_config: Dict[str, Any], config: Dict[str, Any]):
+    """Подогнать только окно в копии отпечатка; экран и файл профиля не менять."""
+    adjusted = dict(fp_config)
+    if config["headless"]:
+        return adjusted, None
+    try:
+        from camoufox.utils import get_screen_cons, _physical_scale
+        screen = get_screen_cons(False)
+        if screen is None:
+            return adjusted, None
+        scale = _physical_scale(adjusted)
+        if scale <= 0:
+            return adjusted, None
+        limits = (int(screen.max_width / scale) if screen.max_width else None,
+                  int(screen.max_height / scale) if screen.max_height else None)
+    except (ImportError, OSError, TypeError, ValueError, AttributeError):
+        return adjusted, None
+    changed = False
+    for axis, limit in zip(("Width", "Height"), limits):
+        outer_key, inner_key = "window.outer" + axis, "window.inner" + axis
+        outer, inner = adjusted.get(outer_key), adjusted.get(inner_key)
+        if not limit or not isinstance(outer, int) or isinstance(outer, bool) or outer <= limit:
+            continue
+        adjusted[outer_key] = limit
+        if isinstance(inner, int) and not isinstance(inner, bool):
+            adjusted[inner_key] = max(1, min(limit, inner - (outer - limit)))
+        adjusted["window.screenX" if axis == "Width" else "window.screenY"] = 0
+        changed = True
+    if not changed:
+        return adjusted, None
+    width, height = adjusted.get("window.outerWidth"), adjusted.get("window.outerHeight")
+    return adjusted, (width, height) if width and height else None
+
+
 def _launch_kwargs(
     profile_dir: Path,
     config: Dict[str, Any],
@@ -110,7 +144,12 @@ def _launch_kwargs(
     if fp_config:
         # Закреплённый аппаратный отпечаток: merge_into в Camoufox не
         # перезаписывает заданные ключи сгенерированным отпечатком хоста.
-        kwargs["config"] = dict(fp_config)
+        effective_fp, actual_window = _fit_profile_window(fp_config, config)
+        kwargs["config"] = effective_fp
+        if actual_window:
+            kwargs["window"] = actual_window
+            print(f"[ВНИМАНИЕ] Окно уменьшено до {actual_window[0]}x{actual_window[1]} "
+                  "под доступный размер экрана. Отпечаток в файле не изменён.")
         # Закреплённый отпечаток задаётся намеренно: без этого флага Camoufox
         # на каждый запуск пишет LeakWarning про ручные navigator/screen.
         kwargs["i_know_what_im_doing"] = True
