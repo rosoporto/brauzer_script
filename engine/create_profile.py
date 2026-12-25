@@ -113,6 +113,54 @@ def _ask_yes_no(prompt: str, default: bool = True) -> bool:
     return answer in ("y", "yes", "д", "да")
 
 
+def _suggest_locale(proxy_raw: str):
+    """Определяет страну через прокси и локальную базу Camoufox, без прямого обхода."""
+    if not proxy_raw:
+        return None, None
+    try:
+        import ipaddress
+        import requests
+        from engine import portable, proxy_checker
+
+        proxy = utils.parse_proxy(proxy_raw)
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.get(proxy_checker.IP_URL, proxies=proxy_checker._requests_proxies(proxy),
+                                   timeout=proxy_checker.DEFAULT_TIMEOUT)
+            response.raise_for_status()
+            ip = str(ipaddress.ip_address(response.text.strip()))
+        portable.install_runtime()
+        from camoufox.geolocation import get_geolocation
+        geo = get_geolocation(ip)
+        country = geo.locale.region
+        return country, {"RU": "ru-RU", "LV": "lv-LV"}.get(country)
+    except Exception:
+        # Не выводить текст исключения, который может содержать реквизиты прокси.
+        return None, None
+
+
+def _select_locale(proxy_raw: str) -> str:
+    country, suggested = _suggest_locale(proxy_raw)
+    if country:
+        print(f"Страна выходного IP по базе GeoIP: {country}.")
+    else:
+        print("Страна выходного IP не определена. Выберите язык вручную.")
+    choices = {"1": "ru-RU", "2": "lv-LV", "3": "en-US", "4": "en-GB"}
+    print("Язык браузера: 1 — русский (ru-RU), 2 — латышский (lv-LV), "
+          "3 — английский США (en-US), 4 — английский Великобритании (en-GB).")
+    default = next((key for key, value in choices.items() if value == suggested), "")
+    while True:
+        suffix = f" [{default}]" if default else ""
+        try:
+            answer = input(f"Выберите язык{suffix}: ").strip()
+        except EOFError:
+            raise utils.ConfigError("Язык не выбран. Повторите создание профиля.") from None
+        answer = answer or default
+        if answer in choices:
+            return choices[answer]
+        print("Введите номер от 1 до 4.")
+
+
 def create_profile(
     name: str,
     proxy_raw: str,
@@ -252,7 +300,11 @@ def _interactive() -> int:
     except ValueError:
         print("  [!] Не разобрал размер окна или он вне диапазона 320–7680 — использую 1366x768.")
         width, height = 1366, 768
-    locale = _ask("Локаль, например en-US", "en-US")
+    try:
+        locale = _select_locale(proxy_raw)
+    except utils.ConfigError as exc:
+        print(f"[ОШИБКА] {exc}")
+        return 1
     start_url = _ask("Стартовая страница", "https://pinterest.com")
     if not start_url.startswith(("http://", "https://")):
         print("  [!] Стартовая страница должна начинаться с http:// или https:// — использую https://pinterest.com.")

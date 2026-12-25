@@ -222,6 +222,9 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
         # Проверяем прокси ДО запуска браузера: недоступный прокси = стоп.
         # Без прокси проверяем прямое соединение (только предупреждение при сбое:
         # браузер может открывать локальные страницы и при отсутствии сети).
+        print(f"Язык браузера: {config.get('locale') or 'определяется автоматически'}.")
+        if not config["geoip"]:
+            print("[ВНИМАНИЕ] Подстройка GeoIP отключена.")
         check = proxy_checker.check_proxy(proxy, logger=logger)
         if check["ok"]:
             kind = "прямое соединение" if proxy is None else f"прокси {utils.mask_proxy(proxy)}"
@@ -232,6 +235,14 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
             )
             if check.get("warning"):
                 print(f"[ВНИМАНИЕ] {check['warning']}")
+            if config["geoip"]:
+                try:
+                    from camoufox.geolocation import get_geolocation
+                    geo = get_geolocation(check["exit_ip"])
+                    print(f"По базе GeoIP: страна {geo.locale.region}, часовой пояс {geo.timezone}.")
+                    print("Браузер повторно определит IP при запуске; данные могут измениться.")
+                except Exception:
+                    print("[ВНИМАНИЕ] Геолокацию IP предварительно определить не удалось.")
         elif proxy:
             exit_code = 5
             exit_reason = f"проверка прокси провалена: {check['error']}"
