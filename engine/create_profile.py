@@ -289,7 +289,9 @@ def _interactive() -> int:
     if os_name not in ("windows", "macos", "linux"):
         print("  [!] Неизвестная ОС — использую windows.")
         os_name = "windows"
-    window = _ask("Размер окна, например 1366x768", "1366x768")
+    default_width, default_height = app_config.default_config()["window"]
+    default_window = f"{default_width}x{default_height}"
+    window = _ask("Размер окна", default_window)
     try:
         width, height = (int(part) for part in window.lower().split("x", 1))
         if not (
@@ -298,8 +300,8 @@ def _interactive() -> int:
         ):
             raise ValueError("window out of range")
     except ValueError:
-        print("  [!] Не разобрал размер окна или он вне диапазона 320–7680 — использую 1366x768.")
-        width, height = 1366, 768
+        print(f"  [!] Не разобрал размер окна или он вне диапазона 320–7680 — использую {default_window}.")
+        width, height = default_width, default_height
     try:
         locale = _select_locale(proxy_raw)
     except utils.ConfigError as exc:

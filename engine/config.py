@@ -34,7 +34,7 @@ WINDOW_MAX = 7680
 DEFAULT_CONFIG: Dict[str, Any] = {
     "version": 2,
     "os": "windows",
-    "window": [1366, 768],
+    "window": [1920, 1080],
     "locale": "en-US",
     "humanize": True,
     "geoip": True,

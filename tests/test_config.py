@@ -1,6 +1,8 @@
 """Регрессионные тесты единой конфигурации (ревью 2.8/2.17)."""
 
 import sys
+import contextlib
+import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,7 +17,7 @@ from engine import create_profile, launcher, utils  # noqa: E402
 class ValidateConfigTest(unittest.TestCase):
     def test_defaults_valid(self):
         cfg = app_config.validate_config({})
-        self.assertEqual(cfg["window"], [1366, 768])
+        self.assertEqual(cfg["window"], [1920, 1080])
         self.assertEqual(cfg["os"], "windows")
         self.assertNotIn("timezone", cfg)
 
@@ -40,6 +42,10 @@ class ValidateConfigTest(unittest.TestCase):
         self.assertNotIn("timezone", cfg)
         self.assertEqual(cfg["window"], [800, 600])
 
+    def test_existing_explicit_window_is_preserved(self):
+        cfg = app_config.validate_config({"window": [1366, 768]})
+        self.assertEqual(cfg["window"], [1366, 768])
+
 
 class CreateProfileValidationTest(unittest.TestCase):
     def setUp(self):
@@ -62,6 +68,15 @@ class CreateProfileValidationTest(unittest.TestCase):
         cfg = launcher._load_config(profile, logger=mock.Mock(warning=lambda *a: None, info=lambda *a: None))
         self.assertEqual(cfg["window"], (1200, 900))
         self.assertNotIn("timezone", data)
+
+    def test_interactive_default_and_invalid_window(self):
+        for answer in ("", "invalid"):
+            with self.subTest(answer=answer), \
+                    mock.patch("builtins.input", side_effect=["synthetic", "", "", answer, "3", ""]), \
+                    mock.patch.object(create_profile, "create_profile", return_value=self.profiles / "synthetic") as create, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(create_profile._interactive(), 0)
+                self.assertEqual(create.call_args.kwargs["config_overrides"]["window"], [1920, 1080])
 
 
 class TransactionalCreateTest(CreateProfileValidationTest):
