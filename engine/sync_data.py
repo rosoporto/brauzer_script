@@ -19,6 +19,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from engine import utils
+from engine import app_transaction
 from engine.transfer_lock import project_lease
 
 COLLECTIONS = ("profiles", "backups")
@@ -260,30 +261,36 @@ def check_application_state(source, dest, *, mirror):
 
 
 def mirror_application(source, dest, dry_run):
+    if not dry_run:
+        app_transaction.update(source, dest, 'full')
+        return
     excluded = (".git", ".zwork", ".venv", "venv", "logs", "__pycache__", "rewies", "profiles", "backups")
     def arguments(origin, target):
         return ["robocopy", str(origin), str(target), "/E", "/R:2", "/W:3", "/NP", "/XJ",
                 "/XD", *(str(origin / name) for name in excluded), ".profile-build-*",
                 "/XF", "*.pyc", "*.pyo", ".env*"]
 
-    marker = dest / ".zwork" / "application.pending"
-    if not dry_run:
-        previous = dest / ".zwork" / "history" / ("application-" + uuid.uuid4().hex)
-        check_state_path(dest, previous)
-        previous.mkdir(parents=True)
-        result = subprocess.run(arguments(dest, previous), check=False).returncode
-        if result >= 8:
-            raise OSError(f"Не удалось сохранить предыдущие файлы приложения: robocopy {result}")
-        print(f"Предыдущие файлы приложения сохранены в {previous}")
-        utils.atomic_write_json(marker, {"source": str(source), "previous": str(previous)})
-    args = arguments(source, dest)
-    if dry_run:
-        args.append("/L")
+    args = arguments(source, dest) + ["/L"]
     code = subprocess.run(args, check=False).returncode
     if code >= 8:
-        raise OSError(f"Ошибка копирования приложения: robocopy {code}")
-    if not dry_run:
-        marker.unlink()
+        raise OSError(f"Ошибка проверки приложения: robocopy {code}")
+
+
+def application_operation(source, dest, mode, *, rollback=False):
+    source, dest = distinct_roots(source, dest)
+    with ExitStack() as locks:
+        for root in sorted((source, dest), key=lambda p: str(p).casefold()):
+            locks.enter_context(project_lease(root, exclusive=True))
+        for root in (source, dest):
+            if (root / '.zwork' / 'pending.json').exists():
+                raise OSError('Прерван перенос профиля; сначала завершите восстановление данных')
+        source_marker = source / '.zwork' / 'application.pending'
+        if source_marker.exists():
+            raise OSError('Источник содержит незавершённое обновление')
+        if rollback:
+            app_transaction.rollback(dest)
+        else:
+            app_transaction.update(source, dest, mode)
 
 
 def transfer(source, dest, *, full=False, dry_run=False, mirror=False):
@@ -346,10 +353,15 @@ def main(argv=None):
     parser.add_argument("--check-roots", action="store_true")
     parser.add_argument("--full", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument('--application-mode', choices=['mirror', 'merge'])
+    parser.add_argument('--rollback-application', action='store_true')
     args = parser.parse_args(argv)
     try:
         if args.check_roots:
             distinct_roots(args.source, args.dest)
+            return 0
+        if args.application_mode or args.rollback_application:
+            application_operation(args.source, args.dest, args.application_mode or 'full', rollback=args.rollback_application)
             return 0
         return transfer(args.source, args.dest, full=args.full, dry_run=args.dry_run, mirror=args.full)
     except (OSError, ValueError, KeyError, utils.PortableError) as exc:

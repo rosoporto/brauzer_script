@@ -33,8 +33,10 @@ try {
   Run-Transfer FromWork @('-Full') 2
   Run-Transfer ToWork @('-Force') 2
   if ((Test-Path (Join-Path $mother 'partial.py')) -or -not (Test-Path $pending)) { throw "pending bypass" }
+  Run-Transfer ToWork @('-Full') 2
+  if (-not (Test-Path $pending)) { throw "unverifiable legacy marker removed" }
+  Remove-Item $pending
   Run-Transfer ToWork @('-Full')
-  if (Test-Path $pending) { throw "retry failed" }
   $busy = [IO.File]::Open((Join-Path $mother '.zwork\transfer.lock'), 'Open', 'ReadWrite', 'ReadWrite')
   try { Run-Transfer FromWork @('-CodeMerge') 2 } finally { $busy.Dispose() }
   Run-Transfer FromWork @('-CodeMerge')

@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -77,16 +78,13 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(next((self.source / ".zwork/conflicts").rglob("example.zip")).read_bytes(), b"B")
 
     def test_full_application_copy_does_not_purge_or_touch_local_files(self):
-        with patch.object(sync_data.subprocess, "run") as run:
-            run.return_value.returncode = 1
-            sync_data.mirror_application(self.source, self.dest, False)
-        args = run.call_args.args[0]
-        self.assertIn("/E", args)
-        self.assertNotIn("/MIR", args)
-        self.assertIn(".env*", args)
-        self.assertIn(str(self.source / "logs"), args)
-        self.assertNotIn("/XC", args)
-        self.assertEqual(run.call_count, 2)
+        (self.source / 'code.py').write_text('new')
+        (self.dest / 'extra.py').write_text('extra')
+        (self.dest / '.env').write_text('private')
+        sync_data.mirror_application(self.source, self.dest, False)
+        self.assertEqual((self.dest / 'code.py').read_text(), 'new')
+        self.assertEqual((self.dest / 'extra.py').read_text(), 'extra')
+        self.assertEqual((self.dest / '.env').read_text(), 'private')
 
     def test_invalid_source_fails_before_mirror(self):
         with patch.object(sync_data, "mirror_application") as mirror:
@@ -150,14 +148,145 @@ class TransferTests(unittest.TestCase):
         self.assertEqual((self.b / "marker").read_bytes(), b"old")
 
     def test_interrupted_application_copy_blocks_launch_until_retry(self):
-        with patch.object(sync_data.subprocess, "run") as run:
-            run.side_effect = [type("Result", (), {"returncode": code})() for code in (1, 8)]
-            with self.assertRaises(OSError):
+        (self.source / 'code.py').write_text('new')
+        with patch.object(sync_data.app_transaction, '_apply', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
                 sync_data.mirror_application(self.source, self.dest, False)
         with self.assertRaises(OSError), utils.project_lease(self.dest):
             self.fail("interrupted application was exposed")
-        with patch.object(sync_data.subprocess, "run") as run:
-            run.return_value.returncode = 1
-            sync_data.mirror_application(self.source, self.dest, False)
+        sync_data.mirror_application(self.source, self.dest, False)
         with utils.project_lease(self.dest):
             pass
+
+    def test_two_interrupted_retries_keep_original_snapshot_and_rollback(self):
+        (self.dest / 'code.py').write_text('original')
+        (self.source / 'code.py').write_text('updated')
+        (self.source / 'new.py').write_text('new')
+        marker = self.dest / '.zwork' / 'application.pending'
+        original = sync_data.app_transaction._atomic_copy
+        attempts = 0
+        def interrupted(src, dst, temp_dir=None):
+            nonlocal attempts
+            if temp_dir is not None:
+                attempts += 1
+                if attempts in (2, 3):
+                    raise KeyboardInterrupt()
+            return original(src, dst, temp_dir)
+        with patch.object(sync_data.app_transaction, '_atomic_copy', side_effect=interrupted):
+            for i in range(2):
+                with self.assertRaises(KeyboardInterrupt):
+                    sync_data.mirror_application(self.source, self.dest, False)
+                journal = utils.read_json_file(marker, what='test')
+                if i == 0:
+                    token = journal['transaction']
+                self.assertEqual(journal['transaction'], token)
+                folder = self.dest / '.zwork' / 'history' / ('application-' + token)
+                self.assertEqual((folder / 'before/code.py').read_text(), 'original')
+        sync_data.app_transaction.rollback(self.dest)
+        self.assertEqual((self.dest / 'code.py').read_text(), 'original')
+        self.assertFalse((self.dest / 'new.py').exists())
+        self.assertFalse(marker.exists())
+
+    def test_resume_rejects_changed_file_and_keeps_marker(self):
+        (self.source / 'code.py').write_text('new')
+        (self.dest / 'code.py').write_text('old')
+        with patch.object(sync_data.app_transaction, '_apply', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                sync_data.mirror_application(self.source, self.dest, False)
+        (self.dest / 'code.py').write_text('unexpected')
+        with self.assertRaises(OSError):
+            sync_data.mirror_application(self.source, self.dest, False)
+        self.assertTrue((self.dest / '.zwork/application.pending').exists())
+        self.assertEqual((self.dest / 'code.py').read_text(), 'unexpected')
+
+    def test_code_modes_exclusions_and_merge(self):
+        (self.source / 'code.py').write_text('new')
+        (self.dest / 'extra.py').write_text('extra')
+        (self.source / '.env').write_text('secret source')
+        (self.dest / '.env').write_text('secret dest')
+        (self.dest / 'python').mkdir()
+        (self.dest / 'python/keep').write_text('runtime')
+        sync_data.application_operation(self.source, self.dest, 'mirror')
+        self.assertFalse((self.dest / 'extra.py').exists())
+        self.assertEqual((self.dest / '.env').read_text(), 'secret dest')
+        self.assertEqual((self.dest / 'python/keep').read_text(), 'runtime')
+        (self.source / 'code.py').write_text('older')
+        os.utime(self.source / 'code.py', (1_600_000_000, 1_600_000_000))
+        sync_data.application_operation(self.source, self.dest, 'merge')
+        self.assertEqual((self.dest / 'code.py').read_text(), 'new')
+
+    def test_snapshot_corruption_prevents_copy_and_rollback(self):
+        (self.source / 'code.py').write_text('new')
+        (self.dest / 'code.py').write_text('old')
+        with patch.object(sync_data.app_transaction, '_apply', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                sync_data.application_operation(self.source, self.dest, 'mirror')
+        marker = self.dest / '.zwork/application.pending'
+        data = utils.read_json_file(marker, what='test')
+        folder = self.dest / '.zwork/history' / ('application-' + data['transaction'])
+        (folder / 'after/code.py').write_text('corrupt')
+        with self.assertRaises(OSError):
+            sync_data.application_operation(self.source, self.dest, 'mirror')
+        with self.assertRaises(OSError):
+            sync_data.application_operation(self.source, self.dest, 'mirror', rollback=True)
+        self.assertTrue(marker.exists())
+        self.assertEqual((self.dest / 'code.py').read_text(), 'old')
+
+    def test_process_termination_twice_then_rollback(self):
+        for name in ('a.py', 'b.py'):
+            (self.dest / name).write_text('old ' + name)
+            (self.source / name).write_text('new ' + name)
+        (self.source / 'c.py').write_text('new file')
+        program = '''
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from engine import sync_data
+original = sync_data.app_transaction._atomic_copy
+def cut(source, target, temp_dir=None):
+    original(source, target, temp_dir)
+    if temp_dir is not None:
+        os._exit(73)
+sync_data.app_transaction._atomic_copy = cut
+sync_data.application_operation(Path(sys.argv[2]), Path(sys.argv[3]), 'mirror')
+'''
+        marker = self.dest / '.zwork/application.pending'
+        first_token = None
+        for _ in range(2):
+            result = subprocess.run([sys.executable, '-B', '-c', program,
+                                     str(Path(__file__).resolve().parents[1]), str(self.source), str(self.dest)])
+            self.assertEqual(result.returncode, 73)
+            data = utils.read_json_file(marker, what='test')
+            first_token = first_token or data['transaction']
+            self.assertEqual(data['transaction'], first_token)
+        sync_data.application_operation(self.source, self.dest, 'mirror', rollback=True)
+        for name in ('a.py', 'b.py'):
+            self.assertEqual((self.dest / name).read_text(), 'old ' + name)
+        self.assertFalse((self.dest / 'c.py').exists())
+        self.assertFalse(marker.exists())
+
+    def test_process_termination_before_copy_and_after_verification(self):
+        (self.source / 'code.py').write_text('new')
+        (self.dest / 'code.py').write_text('old')
+        program = '''
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from engine import sync_data
+original = sync_data.app_transaction._apply
+def cut(*args, **kwargs):
+    if sys.argv[4] == 'after':
+        original(*args, **kwargs)
+    os._exit(73)
+sync_data.app_transaction._apply = cut
+sync_data.application_operation(Path(sys.argv[2]), Path(sys.argv[3]), 'mirror')
+'''
+        for phase in ('before', 'after'):
+            (self.dest / 'code.py').write_text('old')
+            result = subprocess.run([sys.executable, '-B', '-c', program,
+                                     str(Path(__file__).resolve().parents[1]), str(self.source), str(self.dest), phase])
+            self.assertEqual(result.returncode, 73)
+            self.assertTrue((self.dest / '.zwork/application.pending').exists())
+            sync_data.application_operation(self.source, self.dest, 'mirror')
+            self.assertEqual((self.dest / 'code.py').read_text(), 'new')
+            self.assertFalse((self.dest / '.zwork/application.pending').exists())

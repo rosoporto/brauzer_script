@@ -285,6 +285,14 @@ if ($ProfilesTouched) {
     exit $LASTEXITCODE
 }
 
+# Выполнение копирования кода через журналируемую транзакцию.
+if (-not $DryRun) {
+    if (-not $py) { throw "Для безопасного обновления кода требуется portable Python." }
+    $applicationMode = if ($UseMirror) { 'mirror' } else { 'merge' }
+    & $py -B (Join-Path $PSScriptRoot 'engine\sync_data.py') $SourceFull $DestFull --application-mode $applicationMode
+    exit $LASTEXITCODE
+}
+
 # Те же блокировки, что и в engine/transfer_lock.py. Не даём режимам
 # копирования кода использовать частично обновлённую установку.
 $leases = @()
