@@ -38,6 +38,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "locale": "en-US",
     "humanize": True,
     "geoip": True,
+    "browser_geolocation": None,
     "headless": False,
     "start_url": "https://pinterest.com",
 }
@@ -91,6 +92,9 @@ def validate_config(data: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     for key in ("humanize", "geoip", "headless"):
         if not isinstance(config.get(key), bool):
             _fail(key, "должно быть true/false")
+
+    if config.get("browser_geolocation") is not None and not isinstance(config["browser_geolocation"], bool):
+        _fail("browser_geolocation", "должно быть true/false или отсутствовать")
 
     start_url = config.get("start_url")
     if not isinstance(start_url, str) or not start_url.startswith(("http://", "https://")):

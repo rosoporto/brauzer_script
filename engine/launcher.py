@@ -141,6 +141,8 @@ def _launch_kwargs(
         kwargs["window"] = config["window"]
     if config.get("locale"):
         kwargs["locale"] = config["locale"]
+    if config.get("browser_geolocation") is not None:
+        kwargs["firefox_user_prefs"] = {"geo.enabled": config["browser_geolocation"]}
     if fp_config:
         # Закреплённый аппаратный отпечаток: merge_into в Camoufox не
         # перезаписывает заданные ключи сгенерированным отпечатком хоста.
@@ -200,7 +202,30 @@ def _is_context_closed_error(exc: BaseException) -> bool:
     return any(marker in text for marker in _CONTEXT_CLOSED_MARKERS)
 
 
-def run(profile_arg: str, url_override: Optional[str] = None, close_after: int = 0) -> int:
+def _choose_geolocation(profile_dir: Path, config: Dict[str, Any]) -> None:
+    current = config.get("browser_geolocation")
+    label = {True: "включена", False: "отключена", None: "настройка браузера"}[current]
+    print(f"Геолокация браузера: {label}.  Enter — оставить, 1 — включить, 2 — отключить.")
+    while True:
+        try:
+            answer = input("Выбор: ").strip()
+        except EOFError:
+            return
+        if not answer:
+            return
+        if answer in ("1", "2"):
+            value = answer == "1"
+            path = profile_dir / utils.CONFIG_FILENAME
+            data = utils.read_json_file(path, what="Конфигурация профиля") if path.exists() else {}
+            data["browser_geolocation"] = value
+            app_config.validate_config(data)
+            utils.atomic_write_json(path, data)
+            config["browser_geolocation"] = value
+            return
+        print("Введите 1, 2 или нажмите Enter.")
+
+
+def run(profile_arg: str, url_override: Optional[str] = None, close_after: int = 0, choose_geolocation: bool = False) -> int:
     try:
         profile_dir = _resolve_profile(profile_arg)
     except utils.PortableError as exc:
@@ -232,7 +257,9 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
                 config["humanize"],
             )
             utils.check_browser_lock(profile_dir, logger)
-        except utils.PortableError as exc:
+            if choose_geolocation:
+                _choose_geolocation(profile_dir, config)
+        except (utils.PortableError, OSError) as exc:
             exit_code = 3
             exit_reason = f"ошибка подготовки: {exc}"
             print(f"[ОШИБКА] {exc}")
@@ -514,7 +541,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     if args.close_after < 0:
         parser.error("--close-after не может быть отрицательным")
-    return run(args.profile, args.url, args.close_after)
+    return run(args.profile, args.url, args.close_after,
+               choose_geolocation=bool(sys.stdin.isatty() and not args.close_after))
 
 
 if __name__ == "__main__":

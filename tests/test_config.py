@@ -72,7 +72,7 @@ class CreateProfileValidationTest(unittest.TestCase):
     def test_interactive_default_and_invalid_window(self):
         for answer in ("", "invalid"):
             with self.subTest(answer=answer), \
-                    mock.patch("builtins.input", side_effect=["synthetic", "", "", answer, "3", ""]), \
+                    mock.patch("builtins.input", side_effect=["synthetic", "", "", answer, "3", "", ""]), \
                     mock.patch.object(create_profile, "create_profile", return_value=self.profiles / "synthetic") as create, \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(create_profile._interactive(), 0)

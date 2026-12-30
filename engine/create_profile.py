@@ -307,6 +307,7 @@ def _interactive() -> int:
     except utils.ConfigError as exc:
         print(f"[ОШИБКА] {exc}")
         return 1
+    geolocation = _ask_yes_no("Разрешить геолокацию браузера? (нет — сайты не получат координаты)", True)
     start_url = _ask("Стартовая страница", "https://pinterest.com")
     if not start_url.startswith(("http://", "https://")):
         print("  [!] Стартовая страница должна начинаться с http:// или https:// — использую https://pinterest.com.")
@@ -316,6 +317,7 @@ def _interactive() -> int:
         "os": os_name,
         "window": [width, height],
         "locale": locale,
+        "browser_geolocation": geolocation,
         "start_url": start_url,
     }
     try:
