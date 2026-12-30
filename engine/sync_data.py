@@ -73,21 +73,23 @@ def inventory(path: Path):
 
 
 @contextmanager
-def profile_guard(profile):
+def profile_guard(profile, *, create_lock=True):
     ordinary(profile)
     ordinary(profile / utils.BROWSER_DATA_DIRNAME)
     ordinary(profile / utils.BROWSER_DATA_DIRNAME / "parent.lock")
     lock = profile / utils.SESSION_LOCK_NAME
     ordinary(lock)
     with ExitStack() as stack:
-        stream = stack.enter_context(lock.open("a+b"))
-        stream.seek(0, 2)
-        if stream.tell() == 0:
-            stream.write(b"\0")
-            stream.flush()
-        stream.seek(0)
-        utils._lock_byte(stream)
-        stack.callback(utils._unlock_byte, stream)
+        if create_lock or lock.exists():
+            stream = stack.enter_context(lock.open("a+b" if create_lock else "r+b"))
+            if create_lock:
+                stream.seek(0, 2)
+                if stream.tell() == 0:
+                    stream.write(b"\0")
+                    stream.flush()
+            stream.seek(0)
+            utils._lock_byte(stream)
+            stack.callback(utils._unlock_byte, stream)
         parent = profile / utils.BROWSER_DATA_DIRNAME / "parent.lock"
         if parent.exists() and sys.platform == "win32":
             import ctypes
@@ -146,7 +148,7 @@ def rename_retry(source, destination):
             time.sleep(0.2 * (attempt + 1))
 
 
-def recover(dest):
+def recover(dest, *, dry_run=False):
     state = dest / ".zwork"
     journal = state / "pending.json"
     ordinary(journal)
@@ -169,6 +171,10 @@ def recover(dest):
         ordinary(path)
     if live.exists() and old.exists() and (expected is None or tree_digest(live) != expected):
         raise OSError(f"Непроверенная версия {live}. Прежняя версия сохранена в {old}; журнал {journal} сохранён.")
+    if dry_run:
+        if not live.exists() and not old.exists():
+            raise OSError("Восстановление требует проверки версий в .zwork")
+        return kind, live, old
     if not live.exists() and old.exists():
         rename_retry(old, live)
     if not live.exists():
@@ -276,7 +282,7 @@ def mirror_application(source, dest, dry_run):
         raise OSError(f"Ошибка проверки приложения: robocopy {code}")
 
 
-def application_operation(source, dest, mode, *, rollback=False):
+def application_operation(source, dest, mode, *, rollback=False, dry_run=False):
     source, dest = distinct_roots(source, dest)
     with ExitStack() as locks:
         for root in sorted((source, dest), key=lambda p: str(p).casefold()):
@@ -290,7 +296,120 @@ def application_operation(source, dest, mode, *, rollback=False):
         if rollback:
             app_transaction.rollback(dest)
         else:
-            app_transaction.update(source, dest, mode)
+            marker = dest / '.zwork' / 'application.pending'
+            if marker.exists():
+                _, folder, plan = app_transaction._journal(dest)
+                if plan['source'] != str(source) or plan['mode'] != mode:
+                    raise OSError('Журнал относится к другому источнику или режиму')
+                items = plan['files']
+                required = app_transaction.estimate_resume(folder, plan)
+                print('Продолжение сохранённого плана приложения.')
+            else:
+                items = app_transaction.calculate(source, dest, mode)
+                required = app_transaction.estimate(items)
+            for item in items:
+                action = 'добавление' if item['before'] is None else ('удаление, прежняя версия в историю' if item['after'] is None else 'замена, прежняя версия в историю')
+                print(f"app/{item['path']}: {action}")
+            require_space(dest, required)
+            if not dry_run:
+                app_transaction.update(source, dest, mode, items)
+
+
+def require_space(dest, required):
+    free = shutil.disk_usage(dest).free
+    print(f"Оценка места: потребуется до {required} байт; свободно {free} байт.")
+    if free < required:
+        raise OSError("Недостаточно места для переноса; файлы не заменены")
+
+
+def _inventory_bytes(path, listing):
+    total = 0
+    for name, fingerprint in listing.items():
+        if fingerprint is not None:
+            node = path if not name else path / name.lstrip('/')
+            total += ((node.stat().st_size + 4095) // 4096) * 4096 + 4096
+    return total
+
+
+def calculate_transfer(groups, state, *, full):
+    """План по тем же описям, которые проверяются непосредственно перед публикацией."""
+    result = []
+    for kind, incoming, existing in groups:
+        destinations = {name.casefold(): (name, path) for name, path in existing.items()}
+        for name, source in sorted(incoming.items(), key=lambda item: item[0].casefold()):
+            matched = destinations.get(name.casefold())
+            destination = matched[1] if matched else state.parent / kind / name
+            before = inventory(source)
+            previous = inventory(destination) if matched else None
+            conflict = None
+            if previous == before:
+                action = 'skip'
+            elif not matched:
+                action = 'add'
+            elif full:
+                action = 'replace'
+            else:
+                action = 'conflict'
+                digest = hashlib.sha256(json.dumps(before, sort_keys=True).encode()).hexdigest()
+                conflict = state / 'conflicts' / kind / digest / source.name
+                check_state_path(state, conflict)
+                if conflict.exists():
+                    if inventory(conflict) != before:
+                        raise OSError('Обнаружена изменённая копия конфликта')
+                    action = 'conflict-existing'
+            result.append(dict(kind=kind, name=name, source=source, destination=destination,
+                               source_inventory=before, dest_inventory=previous, action=action,
+                               conflict=conflict,
+                               bytes=_inventory_bytes(source, before) if action in ('add', 'replace', 'conflict') else 0))
+        if full:
+            incoming_names = {name.casefold() for name in incoming}
+            for name, path in sorted(existing.items(), key=lambda item: item[0].casefold()):
+                if name.casefold() not in incoming_names:
+                    result.append(dict(kind=kind, name=name, source=None, destination=path,
+                                       source_inventory=None, dest_inventory=inventory(path), action='history', bytes=0))
+    return result
+
+
+def show_transfer_plan(plan):
+    labels = {'skip': 'пропуск — одинаковые', 'add': 'добавление',
+              'replace': 'замена, прежняя версия в историю', 'conflict': 'конфликт, входящая версия в конфликты',
+              'conflict-existing': 'конфликт уже сохранён', 'history': 'перемещение в историю'}
+    for item in plan:
+        print(f"{item['kind']}/{item['name']}: {labels[item['action']]}")
+
+
+def preflight_recovery(source, dest, *, mirror):
+    pending = []
+    for root in (source, dest):
+        info = recover(root, dry_run=True)
+        if info:
+            pending.append((root, *info))
+    groups = [(kind, entries(source, kind), entries(dest, kind)) for kind in COLLECTIONS]
+    profiles = {path for kind, incoming, existing in groups if kind == 'profiles'
+                for path in list(incoming.values()) + list(existing.values())}
+    for root, kind, live, old in pending:
+        if kind == 'profiles' and old.is_dir():
+            profiles.add(old)
+    with ExitStack() as checks:
+        for profile in sorted(profiles, key=lambda p: str(p).casefold()):
+            checks.enter_context(profile_guard(profile, create_lock=False))
+        required = 0
+        for _, incoming, _ in groups:
+            for path in incoming.values():
+                required += _inventory_bytes(path, inventory(path))
+        for root, _, live, old in pending:
+            if root == source and not live.exists() and old.exists():
+                required += _inventory_bytes(old, inventory(old))
+        if mirror:
+            marker = dest / '.zwork' / 'application.pending'
+            if marker.exists():
+                _, folder, app_plan = app_transaction._journal(dest)
+                required += app_transaction.estimate_resume(folder, app_plan)
+            else:
+                required += app_transaction.estimate(app_transaction.calculate(source, dest, 'full'))
+        require_space(dest, required)
+    for root, *_ in pending:
+        recover(root)
 
 
 def transfer(source, dest, *, full=False, dry_run=False, mirror=False):
@@ -298,52 +417,76 @@ def transfer(source, dest, *, full=False, dry_run=False, mirror=False):
     if mirror and not ((source / "engine" / "launcher.py").is_file() and (source / "sync_work.ps1").is_file()):
         raise OSError("Источник не является копией приложения")
     with ExitStack() as locks:
-        if dry_run:
-            for root in sorted((source, dest), key=lambda p: str(p).casefold()):
-                locks.enter_context(project_lease(root))
-        else:
-            for root in sorted((source, dest), key=lambda p: str(p).casefold()):
-                locks.enter_context(project_lease(root, exclusive=True))
-            check_application_state(source, dest, mirror=mirror)
-            recover(source)
-            recover(dest)
+        for root in sorted((source, dest), key=lambda p: str(p).casefold()):
+            locks.enter_context(project_lease(root, exclusive=True))
+        check_application_state(source, dest, mirror=mirror)
+        if any((root / '.zwork' / 'pending.json').exists() for root in (source, dest)):
+            if dry_run:
+                raise OSError('Прерван перенос данных; завершите восстановление перед просмотром плана')
+            preflight_recovery(source, dest, mirror=mirror)
         groups = [(kind, entries(source, kind), entries(dest, kind)) for kind in COLLECTIONS]
-        history = dest / ".zwork" / "history"
-        if history.is_dir():
-            print(f"Предыдущие версии хранятся в {history}; свободно {shutil.disk_usage(dest).free // (1024 * 1024)} МиБ.")
         if full:
             for kind, incoming, existing in groups:
                 if not incoming and existing:
                     raise OSError(f"В источнике нет {kind}, но в приёмнике есть данные. Перенос остановлен.")
+        # Hold every profile guard until the entire transfer has finished.
+        profiles = {path for kind, incoming, existing in groups if kind == 'profiles'
+                    for path in list(incoming.values()) + list(existing.values())}
+        guards = {}
+        for profile in sorted(profiles, key=lambda p: str(p).casefold()):
+            guard = ExitStack()
+            locks.callback(guard.close)
+            guard.enter_context(profile_guard(profile, create_lock=not dry_run))
+            guards[profile] = guard
+        plan = calculate_transfer(groups, dest / '.zwork', full=full)
+        application_items = None
+        application_bytes = 0
         if mirror:
-            mirror_application(source, dest, dry_run)
+            marker = dest / '.zwork' / 'application.pending'
+            if marker.exists():
+                _, folder, application_plan = app_transaction._journal(dest)
+                if application_plan['source'] != str(source) or application_plan['mode'] != 'full':
+                    raise OSError('Журнал относится к другому источнику или режиму')
+                application_bytes = app_transaction.estimate_resume(folder, application_plan)
+                print('Приложение: продолжение сохранённого плана.')
+            else:
+                application_items = app_transaction.calculate(source, dest, 'full')
+                application_bytes = app_transaction.estimate(application_items)
+                print(f'Приложение: изменений файлов — {len(application_items)}.')
+        show_transfer_plan(plan)
+        required = sum(item['bytes'] for item in plan) + application_bytes
+        require_space(dest, required)
+        if dry_run:
+            return 0
+        if mirror:
+            app_transaction.update(source, dest, 'full', application_items)
         clean = True
-        for kind, incoming, existing in groups:
-            for name, item in incoming.items():
-                if dry_run:
-                    print(f"Проверка описи при переносе: {kind}/{name}")
-                    continue
-                if kind == "profiles":
-                    with profile_guard(item):
-                        target = dest / kind / name
-                        if target.exists():
-                            check_idle(target)
-                        if not publish(item, target, dest / ".zwork", full=full):
-                            clean = False
-                elif not publish(item, dest / kind / name, dest / ".zwork", full=full):
-                    clean = False
-            if full and not dry_run:
-                for name in existing.keys() - incoming.keys():
-                    if any(name.casefold() == key.casefold() for key in incoming):
-                        continue
-                    # Одна операция rename: после прерывания доступна ровно одна копия.
-                    if kind == "profiles":
-                        check_idle(existing[name])
-                    old = dest / ".zwork" / "history" / uuid.uuid4().hex / name
-                    check_state_path(dest, old)
-                    old.parent.mkdir(parents=True)
-                    existing[name].rename(old)
+        for item in plan:
+            action, source_item, destination = item['action'], item['source'], item['destination']
+            if source_item is not None and inventory(source_item) != item['source_inventory']:
+                raise OSError(f"Источник изменился после составления плана: {source_item}")
+            previous = inventory(destination) if destination.exists() else None
+            if previous != item['dest_inventory']:
+                raise OSError(f"Приёмник изменился после составления плана: {destination}")
+            if action == 'skip':
+                continue
+            if action == 'conflict-existing':
+                if not item['conflict'].exists() or inventory(item['conflict']) != item['source_inventory']:
+                    raise OSError('Сохранённая копия конфликта изменилась после составления плана')
+                clean = False
+                continue
+            if item['kind'] == 'profiles' and action in ('replace', 'history'):
+                # Windows cannot rename a directory while our own lock file is open.
+                guards[destination].close()
+            if action == 'history':
+                old = dest / '.zwork' / 'history' / uuid.uuid4().hex / destination.name
+                check_state_path(dest, old)
+                old.parent.mkdir(parents=True)
+                destination.rename(old)
+            elif not publish(source_item, destination, dest / '.zwork', full=full):
+                clean = False
         return 0 if clean else 2
+
 
 
 def main(argv=None):
@@ -361,7 +504,9 @@ def main(argv=None):
             distinct_roots(args.source, args.dest)
             return 0
         if args.application_mode or args.rollback_application:
-            application_operation(args.source, args.dest, args.application_mode or 'full', rollback=args.rollback_application)
+            if args.rollback_application and args.dry_run:
+                raise OSError('Просмотр отката не поддерживается')
+            application_operation(args.source, args.dest, args.application_mode or 'full', rollback=args.rollback_application, dry_run=args.dry_run)
             return 0
         return transfer(args.source, args.dest, full=args.full, dry_run=args.dry_run, mirror=args.full)
     except (OSError, ValueError, KeyError, utils.PortableError) as exc:

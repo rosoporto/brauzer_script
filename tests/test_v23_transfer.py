@@ -1,4 +1,6 @@
 import os
+import io
+import contextlib
 import subprocess
 import sys
 import tempfile
@@ -67,6 +69,73 @@ class TransferTests(unittest.TestCase):
         self.assertFalse(self.b.exists())
         self.assertEqual({p.name for p in (self.dest / ".zwork").iterdir()}, {"transfer.lock"})
         self.assertEqual({p.name for p in (self.source / ".zwork").iterdir()}, {"transfer.lock"})
+
+    def test_preview_matches_full_execution_in_both_directions(self):
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                source, dest = root / 'source', root / 'dest'
+                for base in (source, dest):
+                    (base / 'profiles').mkdir(parents=True)
+                    (base / 'backups').mkdir()
+                    (base / 'engine').mkdir()
+                    (base / 'engine/launcher.py').write_text('app')
+                    (base / 'sync_work.ps1').write_text('app')
+                if reverse:
+                    source, dest = dest, source
+                for base, names in ((source, {'same': '1', 'changed': 'new', 'added': 'new'}),
+                                    (dest, {'same': '1', 'changed': 'old', 'removed': 'old'})):
+                    for name, value in names.items():
+                        (base / 'profiles' / name).mkdir()
+                        (base / 'profiles' / name / 'data').write_text(value)
+                        (base / 'backups' / (name + '.zip')).write_text(value)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(sync_data.transfer(source, dest, full=True, mirror=True, dry_run=True), 0)
+                preview = out.getvalue()
+                for fragment in ('profiles/same: пропуск', 'profiles/added: добавление',
+                                 'profiles/changed: замена', 'profiles/removed: перемещение в историю',
+                                 'backups/changed.zip: замена', 'backups/removed.zip: перемещение в историю'):
+                    self.assertIn(fragment, preview)
+                self.assertEqual(sync_data.transfer(source, dest, full=True, mirror=True), 0)
+                self.assertEqual((dest / 'profiles/changed/data').read_text(), 'new')
+                self.assertEqual((dest / 'profiles/added/data').read_text(), 'new')
+                self.assertFalse((dest / 'profiles/removed').exists())
+                self.assertEqual((dest / 'backups/changed.zip').read_text(), 'new')
+                self.assertFalse((dest / 'backups/removed.zip').exists())
+                self.assertTrue(any(p.read_text() == 'old' for p in (dest / '.zwork/history').rglob('data')))
+                self.assertTrue(any(p.read_text() == 'old' for p in (dest / '.zwork/history').rglob('removed.zip')))
+
+    def test_insufficient_space_and_busy_profile_stop_before_application_copy(self):
+        for root in (self.source, self.dest):
+            (root / 'engine').mkdir(exist_ok=True)
+            (root / 'engine/launcher.py').write_text('old' if root == self.dest else 'new')
+            (root / 'sync_work.ps1').write_text('app')
+        with patch.object(sync_data.shutil, 'disk_usage', return_value=type('Disk', (), {'free': 0})()):
+            with self.assertRaisesRegex(OSError, 'Недостаточно места'):
+                sync_data.transfer(self.source, self.dest, full=True, mirror=True)
+        self.assertEqual((self.dest / 'engine/launcher.py').read_text(), 'old')
+        self.assertFalse(self.b.exists())
+        lock = utils.ProfileLock(self.a)
+        lock.acquire()
+        try:
+            with self.assertRaises(OSError):
+                sync_data.transfer(self.source, self.dest, full=True, mirror=True)
+        finally:
+            lock.release()
+        self.assertEqual((self.dest / 'engine/launcher.py').read_text(), 'old')
+        self.assertFalse(self.b.exists())
+
+    def test_preview_conflict_matches_non_destructive_transfer(self):
+        self.b.mkdir(parents=True)
+        (self.b / 'marker').write_bytes(b'different')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(sync_data.transfer(self.source, self.dest, dry_run=True), 0)
+        self.assertIn('profiles/acc: конфликт', out.getvalue())
+        self.assertEqual(sync_data.transfer(self.source, self.dest), 2)
+        self.assertEqual((self.b / 'marker').read_bytes(), b'different')
+        self.assertEqual(next((self.dest / '.zwork/conflicts').rglob('marker')).read_bytes(), b'old')
 
     def test_backup_collision_and_reverse(self):
         for directory, payload in ((self.source, b"A"), (self.dest, b"B")):

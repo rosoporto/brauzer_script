@@ -105,14 +105,8 @@ def _journal(dest):
     return marker, directory, plan
 
 
-def _prepare(source, dest, mode):
+def calculate(source, dest, mode):
     src, dst = scan(source, mode), scan(dest, mode)
-    token = uuid.uuid4().hex
-    folder = dest / '.zwork' / 'history' / ('application-' + token)
-    for node in (dest / '.zwork', folder.parent):
-        if node.is_symlink() or node.is_junction():
-            raise OSError('Недопустимая ссылка в истории')
-    folder.mkdir(parents=True)
     items = []
     for key in sorted(src.keys() | (dst.keys() if mode == 'mirror' else set())):
         source_entry, dest_entry = src.get(key), dst.get(key)
@@ -123,19 +117,51 @@ def _prepare(source, dest, mode):
         rel = source_entry[0] if source_entry else dest_entry[0]
         old = digest(dest_entry[1]) if dest_entry else None
         new = digest(source_entry[1]) if source_entry else None
-        if old == new:
-            continue
-        if old is not None:
-            target = _path(folder / 'before', rel)
-            _atomic_copy(dest_entry[1], target)
-            if digest(target) != old or digest(dest_entry[1]) != old:
-                raise OSError(f'Файл изменился при сохранении: {rel}')
-        if new is not None:
-            target = _path(folder / 'after', rel)
-            _atomic_copy(source_entry[1], target)
-            if digest(target) != new or digest(source_entry[1]) != new:
-                raise OSError(f'Источник изменился при подготовке: {rel}')
-        items.append({'path': rel, 'before': old, 'after': new})
+        if old != new:
+            items.append({'path': rel, 'before': old, 'after': new,
+                          'before_size': dest_entry[1].stat().st_size if dest_entry else 0,
+                          'after_size': source_entry[1].stat().st_size if source_entry else 0})
+    return items
+
+
+def estimate(items):
+    # Snapshots remain on disk; applying one file also needs a temporary copy.
+    return sum(i['before_size'] + i['after_size'] + 8192 for i in items) + max((i['after_size'] for i in items), default=0)
+
+
+def estimate_resume(folder, plan):
+    sizes = []
+    for item in plan['files']:
+        if item.get('after') is not None:
+            path = _path(folder / 'after', item['path'])
+            if not path.is_file():
+                raise OSError(f'Отсутствует подготовленный файл: {path}')
+            sizes.append(path.stat().st_size)
+    return max(sizes, default=0) + (4096 if sizes else 0)
+
+
+def _prepare(source, dest, mode, items=None):
+    if items is None:
+        items = calculate(source, dest, mode)
+    token = uuid.uuid4().hex
+    folder = dest / '.zwork' / 'history' / ('application-' + token)
+    for node in (dest / '.zwork', folder.parent):
+        if node.is_symlink() or node.is_junction():
+            raise OSError('Недопустимая ссылка в истории')
+    folder.mkdir(parents=True)
+    for item in items:
+        rel = item['path']
+        for root, key, location in ((dest, 'before', 'before'), (source, 'after', 'after')):
+            expected = item[key]
+            path = _path(root, rel)
+            actual = digest(path) if path.is_file() else None
+            if actual != expected:
+                raise OSError(f'Файл изменился после составления плана: {path}')
+            if expected is not None:
+                target = _path(folder / location, rel)
+                _atomic_copy(path, target)
+                if digest(target) != expected or digest(path) != expected:
+                    raise OSError(f'Файл изменился при сохранении: {path}')
     for item in items:
         for root, key in ((source, 'after'), (dest, 'before')):
             path = _path(root, item['path'])
@@ -191,14 +217,14 @@ def _apply(dest, folder, plan, *, rollback=False):
             raise OSError(f'Не совпадает хеш после операции: {target}')
 
 
-def update(source, dest, mode):
+def update(source, dest, mode, items=None):
     marker = dest / '.zwork' / 'application.pending'
     if marker.exists():
         marker, folder, plan = _journal(dest)
         if plan['source'] != str(source) or plan['mode'] != mode:
             raise OSError('Повторите обновление из того же источника и в том же режиме либо выполните откат')
     else:
-        marker, folder, plan = _prepare(source, dest, mode)
+        marker, folder, plan = _prepare(source, dest, mode, items)
     _apply(dest, folder, plan)
     marker.unlink()
     print(f'Обновление проверено; исходная версия: {folder}')

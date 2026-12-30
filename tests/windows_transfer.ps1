@@ -15,6 +15,8 @@ function Run-Transfer([string]$Direction,[string[]]$Options=@(),[int]$Expect=0) 
   if ($LASTEXITCODE -ne $Expect) { throw "Unexpected exit $LASTEXITCODE expected $Expect" }
 }
 try {
+  $preview = (& powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $ProjectRoot "sync_work.ps1") -Direction FromWork -LocalPath $mother -WorkPath $work -DryRun 2>&1 | Out-String)
+  if ($LASTEXITCODE -ne 0 -or $preview -notmatch 'profiles/acc:') { throw "missing FromWork preview" }
   Run-Transfer FromWork @('-DryRun')
   if (Test-Path (Join-Path $mother "profiles")) { throw "dry-run writes" }
   Run-Transfer FromWork
@@ -23,6 +25,8 @@ try {
   if ((Get-Content (Join-Path $mother "profiles\acc\marker")) -ne 'generation1') { throw "conflict lost" }
   Run-Transfer FromWork @('-Full')
   if ((Get-Content (Join-Path $mother "profiles\acc\marker")) -ne 'generation2') { throw "failed Full" }
+  $preview = (& powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $ProjectRoot "sync_work.ps1") -Direction ToWork -LocalPath $mother -WorkPath $work -Full -DryRun 2>&1 | Out-String)
+  if ($LASTEXITCODE -ne 0 -or $preview -notmatch 'profiles/acc:') { throw "missing ToWork preview" }
   Run-Transfer ToWork @('-Full')
   $pending = Join-Path $work '.zwork\application.pending'
   $codeFile = Join-Path $work 'partial.py'

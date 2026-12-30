@@ -5,7 +5,7 @@
 
 .DESCRIPTION
     Термины: батники sync_*.bat — кнопки-обёртки. Ядро синхронизации — этот
-    скрипт (sync_work.ps1, вызывает robocopy). Обмениваются ФАЙЛАМИ две копии,
+    скрипт (sync_work.ps1 и engine/sync_data.py). Обмениваются ФАЙЛАМИ две копии,
     каждая в свою сторону и только своим назначением:
 
       Материнская (разработка, Git)  — по умолчанию E:\AutoClaw2_projects\brauzer_script
@@ -285,68 +285,10 @@ if ($ProfilesTouched) {
     exit $LASTEXITCODE
 }
 
-# Выполнение копирования кода через журналируемую транзакцию.
-if (-not $DryRun) {
-    if (-not $py) { throw "Для безопасного обновления кода требуется portable Python." }
-    $applicationMode = if ($UseMirror) { 'mirror' } else { 'merge' }
-    & $py -B (Join-Path $PSScriptRoot 'engine\sync_data.py') $SourceFull $DestFull --application-mode $applicationMode
-    exit $LASTEXITCODE
-}
-
-# Те же блокировки, что и в engine/transfer_lock.py. Не даём режимам
-# копирования кода использовать частично обновлённую установку.
-$leases = @()
-try {
-    foreach ($root in (@($SourceFull, $DestFull) | Sort-Object)) {
-        $state = Join-Path $root '.zwork'
-        $lock = Join-Path $state 'transfer.lock'
-        foreach ($path in @($state, $lock)) {
-            if ((Test-Path -LiteralPath $path) -and
-                ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                throw "Недопустимая ссылка в каталоге блокировок."
-            }
-        }
-        if (-not $DryRun) {
-            [void][IO.Directory]::CreateDirectory($state)
-            $leases += [IO.File]::Open($lock, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-        }
-        if (Test-Path -LiteralPath (Join-Path $state 'application.pending')) {
-            Write-Host "Обновление прервано. Повторите -Full из прежнего источника в прежнем направлении."
-            exit 2
-        }
-    }
-
-    $WorstCode = 0
-
-    function Invoke-Robo {
-        param([string[]]$RoboArgs)
-        & robocopy @RoboArgs
-        $script:WorstCode = [Math]::Max($script:WorstCode, $LASTEXITCODE)
-    }
-
-    if ($UseMirror) {
-        $RoboArgs = @($Source, $Dest, '/MIR', '/R:2', '/W:3', '/NP', '/XJ', '/XD') + $ExcludeDirs + @('/XF', '*.pyc', '*.pyo', '.env')
-        if ($DryRun) { $RoboArgs += '/L' }
-        Invoke-Robo -RoboArgs $RoboArgs
-    } elseif ($CodeMerge) {
-        # Слияние кода без /MIR: /E копирует новое/изменённое, /XO не перезаписывает файлы новее на приёмнике
-        $RoboArgs = @($Source, $Dest, '/E', '/XO', '/R:2', '/W:3', '/NP', '/XJ', '/XD') + $ExcludeDirs + @('/XF', '*.pyc', '*.pyo', '.env')
-        if ($DryRun) { $RoboArgs += '/L' }
-        Invoke-Robo -RoboArgs $RoboArgs
-    }
-} catch [System.IO.IOException] {
-    Write-Host "Копия занята или недоступна. $($_.Exception.Message)"
-    exit 2
-} finally {
-    foreach ($lease in $leases) { $lease.Dispose() }
-}
-
-if ($WorstCode -lt 8) {
-    Write-Host ""
-    Write-Host "Синхронизация завершена (robocopy exit $WorstCode)." -ForegroundColor Green
-    exit 0
-} else {
-    Write-Host ""
-    Write-Host "ОШИБКА синхронизации (robocopy exit $WorstCode). Частая причина — браузер открыт в одной из копий." -ForegroundColor Red
-    exit $WorstCode
-}
+# Планирование и копирование кода используют единый расчёт.
+if (-not $py) { throw "Для безопасного обновления кода требуется portable Python." }
+$applicationMode = if ($UseMirror) { 'mirror' } else { 'merge' }
+$options = @('--application-mode', $applicationMode)
+if ($DryRun) { $options += '--dry-run' }
+& $py -B (Join-Path $PSScriptRoot 'engine\sync_data.py') $SourceFull $DestFull @options
+exit $LASTEXITCODE
