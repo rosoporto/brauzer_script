@@ -308,6 +308,12 @@ def _interactive() -> int:
         print(f"[ОШИБКА] {exc}")
         return 1
     geolocation = _ask_yes_no("Разрешить геолокацию браузера? (нет — сайты не получат координаты)", True)
+    while True:
+        try:
+            group = app_config.normalize_group(_ask("Группа профиля (Enter — без группы)"))
+            break
+        except utils.ConfigError as exc:
+            print(f"[ОШИБКА] {exc}")
     start_url = _ask("Стартовая страница", "https://pinterest.com")
     if not start_url.startswith(("http://", "https://")):
         print("  [!] Стартовая страница должна начинаться с http:// или https:// — использую https://pinterest.com.")
@@ -318,6 +324,7 @@ def _interactive() -> int:
         "window": [width, height],
         "locale": locale,
         "browser_geolocation": geolocation,
+        "group": group,
         "start_url": start_url,
     }
     try:
@@ -386,6 +393,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--os", dest="os_name", choices=["windows", "macos", "linux"])
     parser.add_argument("--window", help="Размер окна, например 1366x768")
     parser.add_argument("--locale", help="Локаль, например en-US")
+    parser.add_argument("--group", help="Группа профиля")
     parser.add_argument("--url", help="Стартовая страница")
     parser.add_argument("--headless", action="store_true", help="Запускать без окна")
     parser.add_argument("--no-geoip", action="store_true", help="Не подстраивать локаль/таймзону по IP")
@@ -411,6 +419,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     overrides: Dict[str, Any] = {
         "os": args.os_name,
         "locale": args.locale,
+        "group": args.group,
         "start_url": args.url,
     }
     if args.window:

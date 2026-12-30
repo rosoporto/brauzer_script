@@ -36,6 +36,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "os": "windows",
     "window": [1920, 1080],
     "locale": "en-US",
+    "group": None,
     "humanize": True,
     "geoip": True,
     "browser_geolocation": None,
@@ -56,6 +57,21 @@ def default_config() -> Dict[str, Any]:
 
 def _fail(field: str, message: str) -> None:
     raise utils.ConfigError(f"Конфигурация профиля: поле «{field}» {message}.")
+
+
+def normalize_group(value: Any) -> Optional[str]:
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        _fail("group", "должно быть названием группы или отсутствовать")
+    value = value.strip()
+    if not value:
+        return None
+    if len(value) > 80 or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        _fail("group", "должно содержать не более 80 символов без управляющих символов")
+    if value.casefold() == "без группы":
+        _fail("group", "«Без группы» зарезервировано для профилей без группы")
+    return value
 
 
 def validate_config(data: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
@@ -88,6 +104,8 @@ def validate_config(data: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     locale = config.get("locale")
     if locale is not None and (not isinstance(locale, str) or not locale.strip()):
         _fail("locale", "должно быть непустой строкой или отсутствовать")
+
+    config["group"] = normalize_group(config.get("group"))
 
     for key in ("humanize", "geoip", "headless"):
         if not isinstance(config.get(key), bool):
