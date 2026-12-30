@@ -21,6 +21,8 @@ Portable/
 │   ├── portable.py         локальные пути Camoufox/GeoIP + патч maxminddb
 │   ├── socks_bridge.py     локальный SOCKS5-мост для прокси с авторизацией (RFC 1928/1929)
 │   ├── fingerprint_manager.py переносимый аппаратный отпечаток (fingerprint.json)
+│   ├── sync_data.py        планирование и перенос профилей и архивов
+│   ├── app_transaction.py  журнал обновления приложения и откат
 │   ├── setup_python.ps1    разворачивание portable Python (вызывается из setup_portable.bat)
 │   ├── ensure_uv.ps1       докачка закреплённого uv в tools\ (sha256 в скрипте)
 │   └── check_uv_lock.ps1   сверка uv.lock/export с requirements.txt (check_uv.bat)
@@ -482,6 +484,13 @@ python\python.exe engine\status.py
 Буква диска рабочей копии может меняться — находится авто-поиском по дискам
 или явным аргументом `sync_to_work.bat H:\brauzer_script`. Режим `-Full` обновляет
 также среду выполнения и заменяет профили и архивы с сохранением предыдущих версий.
+Для предварительного просмотра выполните в PowerShell из корня проекта
+`powershell -ExecutionPolicy Bypass -File .\sync_work.ps1 -Direction FromWork -DryRun`
+или замените направление на `ToWork` и при необходимости добавьте `-Full`. План покажет
+пропуски, добавления, замены, конфликты, перенос в историю и примерную потребность
+в месте. Оценка не резервирует место; занятый профиль и недостаток места останавливают
+перенос до замены. При обрыве обновления приложения повторите команду с теми же
+путями и режимом либо выполните откат по инструкции ниже; маркер вручную не удаляйте.
 Git хранит только код и документацию: `profiles/` с паролями и сессиями, рантайм
 (`python/`, `camoufox_bin/`, `wheelhouse/`) и `backups/` исключены через `.gitignore`.
 Подробно: [docs/WORK-COPY-AND-GIT.md](docs/WORK-COPY-AND-GIT.md).
