@@ -20,6 +20,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -46,6 +48,50 @@ _BUSY_MARKERS = (
     "already in use",
     "target page, context or browser has been closed",
 )
+
+
+def _download_filename(name: str) -> str:
+    """Use a safe Windows filename, never a path supplied by a website."""
+    name = re.split(r"[/\\]", name)[-1]
+    name = re.sub(r'[\x00-\x1f<>:"/\\|?*]', '_', name).strip(' .')[:180].rstrip(' .')
+    if not name:
+        return "download"
+    if re.match(r"(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", name):
+        name = "_" + name
+    return name
+
+
+def _save_download(download, destination: Path, logger) -> None:
+    """Persist Playwright's temporary download before the context is closed."""
+    target = None
+    reserved = False
+    try:
+        destination.mkdir(parents=True, exist_ok=True)
+        filename = _download_filename(download.suggested_filename)
+        stem, suffix = os.path.splitext(filename)
+        for number in range(10000):
+            target = destination / (filename if number == 0 else f"{stem} ({number}){suffix}")
+            try:
+                fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                os.close(fd)
+                reserved = True
+                break
+            except FileExistsError:
+                continue
+        else:
+            target = None
+            raise OSError("Не удалось подобрать свободное имя файла")
+        download.save_as(target)
+        print(f"[ЗАГРУЗКА] Сохранено: {target}")
+        logger.info("Файл загрузки сохранён")
+    except Exception as exc:
+        if reserved and target is not None:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+        print(f"[ОШИБКА] Не удалось сохранить загрузку ({type(exc).__name__}).")
+        logger.error("Не удалось сохранить загрузку (%s)", type(exc).__name__)
 
 
 def _load_config(profile_dir: Path, logger) -> Dict[str, Any]:
@@ -410,6 +456,9 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
 
             def watch_page(open_page):
                 open_page.on("crash", on_crash)
+                open_page.on("download", lambda download: _save_download(
+                    download, Path.home() / "Downloads" / "Camoufox" / _download_filename(profile_dir.name), logger
+                ))
 
             for open_page in context.pages:
                 watch_page(open_page)
@@ -428,6 +477,7 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
                 print("[ВНИМАНИЕ] Стартовая страница не открылась.")
 
             print(f"Профиль «{profile_dir.name}» запущен. Прокси: {utils.mask_proxy(proxy)}")
+            print(f"Загрузки сохраняются в: {Path.home() / 'Downloads' / 'Camoufox' / _download_filename(profile_dir.name)}")
             print("Закройте окно браузера, чтобы завершить сессию и сохранить куки.")
 
             # Держим процесс, пока открыто хотя бы одно окно.
