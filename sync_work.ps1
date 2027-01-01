@@ -227,7 +227,7 @@ if ($Direction -eq 'ToWork' -and -not $Full) {
     $Hotfixes = @()
     $WorkCodeFiles = Get-ChildItem -LiteralPath $WorkResolved -Recurse -File -ErrorAction SilentlyContinue |
         Where-Object {
-            $_.FullName -notmatch '\\(profiles|python|camoufox_bin|wheelhouse|backups|logs|rewies|\.git|\.zwork|__pycache__)\\' -and
+            $_.FullName -notmatch '\\(profiles|python|camoufox_bin|wheelhouse|backups|download|logs|rewies|\.git|\.zwork|__pycache__)\\' -and
             ($CodeExtensions -contains $_.Extension.ToLower() -or $_.Name -in @('.gitignore', '.gitattributes', '.python-version'))
         }
     foreach ($WorkFile in $WorkCodeFiles) {

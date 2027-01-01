@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
+from engine import app_transaction
 from engine.launcher import _download_filename, _save_download
 
 
@@ -29,6 +30,19 @@ class DownloadTest(unittest.TestCase):
             _save_download(download, folder, logging.getLogger('test'))
             self.assertFalse((folder / 'image (2).png').exists())
             self.assertEqual((folder / 'image (1).png').read_bytes(), b'new')
+
+    def test_application_updates_neither_copy_nor_remove_downloads(self):
+        with tempfile.TemporaryDirectory() as root:
+            source, dest = Path(root) / 'source', Path(root) / 'dest'
+            for base, content in ((source, b'source'), (dest, b'destination')):
+                (base / 'download' / 'profile').mkdir(parents=True)
+                (base / 'download' / 'profile' / 'file.py').write_bytes(content)
+                (base / 'app.py').write_bytes(b'app')
+            for mode in ('full', 'merge', 'mirror'):
+                with self.subTest(mode=mode):
+                    app_transaction.update(source, dest, mode)
+                    self.assertEqual((dest / 'download/profile/file.py').read_bytes(), b'destination')
+                    self.assertEqual((source / 'download/profile/file.py').read_bytes(), b'source')
 
 
 if __name__ == '__main__':

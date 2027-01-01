@@ -13,6 +13,7 @@
 
 # --- Логи ---
 /logs/
+/download/
 
 # --- Portable-рантайм: восстанавливается setup_portable.bat, версии в requirements.txt ---
 /python/

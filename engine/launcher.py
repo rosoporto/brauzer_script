@@ -457,7 +457,7 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
             def watch_page(open_page):
                 open_page.on("crash", on_crash)
                 open_page.on("download", lambda download: _save_download(
-                    download, Path.home() / "Downloads" / "Camoufox" / _download_filename(profile_dir.name), logger
+                    download, utils.ROOT / "download" / _download_filename(profile_dir.name), logger
                 ))
 
             for open_page in context.pages:
@@ -476,8 +476,12 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
                 logger.warning("Стартовая страница не открылась (%s)", type(exc).__name__)
                 print("[ВНИМАНИЕ] Стартовая страница не открылась.")
 
+            if crashed:
+                raise RuntimeError("Вкладка аварийно завершилась при открытии стартовой страницы.")
+            if context_closed:
+                raise RuntimeError("Браузер закрылся при открытии стартовой страницы.")
             print(f"Профиль «{profile_dir.name}» запущен. Прокси: {utils.mask_proxy(proxy)}")
-            print(f"Загрузки сохраняются в: {Path.home() / 'Downloads' / 'Camoufox' / _download_filename(profile_dir.name)}")
+            print(f"Загрузки сохраняются в: {utils.ROOT / 'download' / _download_filename(profile_dir.name)}")
             print("Закройте окно браузера, чтобы завершить сессию и сохранить куки.")
 
             # Держим процесс, пока открыто хотя бы одно окно.
@@ -510,6 +514,8 @@ def run(profile_arg: str, url_override: Optional[str] = None, close_after: int =
             if crashed:
                 exit_code = 1
                 exit_reason = "аварийное завершение вкладки"
+            if exit_code:
+                print(f"[ОШИБКА] Работа профиля прервана: {exit_reason}.")
             logger.info(exit_reason)
         except utils.PortableError as exc:
             exit_code = 3

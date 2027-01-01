@@ -270,7 +270,7 @@ def mirror_application(source, dest, dry_run):
     if not dry_run:
         app_transaction.update(source, dest, 'full')
         return
-    excluded = (".git", ".zwork", ".venv", "venv", "logs", "__pycache__", "rewies", "profiles", "backups")
+    excluded = (".git", ".zwork", ".venv", "venv", "logs", "__pycache__", "rewies", "profiles", "backups", "download")
     def arguments(origin, target):
         return ["robocopy", str(origin), str(target), "/E", "/R:2", "/W:3", "/NP", "/XJ",
                 "/XD", *(str(origin / name) for name in excluded), ".profile-build-*",

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from engine import utils
 
-EXCLUDED_COMMON = {'.git', '.zwork', '.venv', 'venv', 'logs', '__pycache__', 'rewies', 'profiles', 'backups'}
+EXCLUDED_COMMON = {'.git', '.zwork', '.venv', 'venv', 'logs', '__pycache__', 'rewies', 'profiles', 'backups', 'download'}
 EXCLUDED_CODE = EXCLUDED_COMMON | {'python', 'camoufox_bin', 'wheelhouse'}
 
 
